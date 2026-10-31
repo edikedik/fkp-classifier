@@ -1,0 +1,25 @@
+lXFeatures:
+  map_name: PSKD
+  num_proc: 1
+  num_nodes: 260
+  pbar: true
+Pipeline:
+  num_proc: 1
+  use_joblib: False
+  discovery:
+    # Post-join (final) hit filter
+    max_insert: 300
+    min_size: 180
+    min_cov_hmm: 0.7
+    max_overlap: 10
+    annotation:
+      # Initial hit + merge-fragment floor thresholds
+      min_score: 30
+      min_cov_hmm: 0.33
+      min_size: 50
+      num_proc: 1
+  annotation:
+    min_cov_hmm: 0.7
+    min_cov_seq: 0.7
+    max_pvalue: 0.001
+    num_proc: 1
