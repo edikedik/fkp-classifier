@@ -10,11 +10,11 @@ from .models import DeepGOModel, MLPModel
 from .utils import NAMESPACES, Ontology, load_normal_forms
 
 __all__ = [
+    "NAMESPACES",
     "BaseDeepGOModel",
     "DeepGOModel",
     "MLPBlock",
     "MLPModel",
-    "NAMESPACES",
     "Ontology",
     "Residual",
     "load_normal_forms",

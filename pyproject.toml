@@ -51,7 +51,13 @@ dev = [
     "notebook>=7.4.4",
     # nb/shap.ipynb: regenerates fkp/resources/go_terms.json
     "pronto",
+    # Code quality (see .pre-commit-config.yaml)
+    "black",
+    "pre-commit",
+    "pyrefly",
     "ruff",
+    # Tests (see tests/)
+    "pytest>=8.0",
 ]
 
 [[tool.uv.index]]
@@ -99,7 +105,7 @@ ignore = [
 
 [tool.black]
 line-length = 99
-target-version = ["py311", "py312", "py313"]
+target-version = ["py312"]
 include = '\.pyi?$'
 extend-exclude = '''
 /(
@@ -114,3 +120,32 @@ extend-exclude = '''
   | dist
 )/
 '''
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --import-mode=importlib"
+filterwarnings = [
+    # Environment noise from `requests` version pins, unrelated to the code under test
+    "ignore:urllib3 .* or chardet:Warning",
+]
+
+[tool.pyrefly]
+python-version = "3.12"
+# Known pre-existing errors; only new ones fail. Refresh: `pyrefly check --update-baseline`
+baseline = ".pyrefly-baseline.json"
+# Active publication path only; obsolete modules are listed in AGENTS.md
+project-includes = ["fkp", "scripts/setup", "scripts/training/benchmark_models.py"]
+project-excludes = [
+    "**/.venv/**",
+    "fkp/features/esm.py",
+    "fkp/features/d_pfp.py",
+    "fkp/ml/checkpoint.py",
+    "fkp/ml/dataset.py",
+    "fkp/ml/esm.py",
+    "fkp/ml/opt.py",
+    "fkp/ml/trainer.py",
+    "fkp/up2ipr.py",
+    "scripts/setup/panther_orthologs_tmp.py",
+    "scripts/setup/train_dataset_embeddings.py",
+    "scripts/setup/train_dataset_orthologs.py",
+]

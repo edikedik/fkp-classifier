@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import json
 import re
-import typing as t
-from functools import lru_cache
 from collections import abc, defaultdict
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,10 +21,11 @@ from fkp.inference import extract_features, resolve_seqs
 from fkp.ml.model import DEFAULT_MODELS_DIR, load_ensembles
 from fkp.seq.pipeline import Pipeline
 
+type SeqList = lxc.ChainList[lxc.ChainSequence]
+
+
 _PFP_RE = re.compile(r"^PFP\(p=(\d+)_i=\d+\)$")
 _GO_RE = re.compile(r".*(GO_\d+)$")  # matches bare GO_XXXXXXX and DeepGO_{ONT}_GO_XXXXXXX
-
-SeqList: t.TypeAlias = lxc.ChainList[lxc.ChainSequence]
 
 
 def enrich_attributions(
@@ -98,15 +98,13 @@ def enrich_attributions(
                     row_data["GODescription"].append(desc)
             yield dict(valmap(lambda x: ";".join(x), row_data))
 
-    @lru_cache(maxsize=None)
+    @cache
     def _row(inst_idx: int) -> dict[str, Any]:
         return features_df.row(inst_idx, named=True)
 
-    @lru_cache(maxsize=None)
+    @cache
     def _dom_map(inst_idx: int) -> dict:
-        return one(domains[hit_ids[inst_idx]]).get_map(
-            PSKD_NAME, 'seq1'
-        )
+        return one(domains[hit_ids[inst_idx]]).get_map(PSKD_NAME, "seq1")
 
     def _feat_val(inst_idx: int, coal: str) -> str:
         def _fmt(v: object) -> str:
@@ -131,7 +129,7 @@ def enrich_attributions(
 
     hit_id_col = [hit_ids[i] for i in inst_idxs]
 
-    feat_val_col = [_feat_val(i, f) for i, f in zip(inst_idxs, feat_strs)]
+    feat_val_col = [_feat_val(i, f) for i, f in zip(inst_idxs, feat_strs, strict=True)]
 
     result = attr.with_columns(
         pl.Series("HitID", hit_id_col, dtype=pl.Utf8),
@@ -143,7 +141,7 @@ def enrich_attributions(
     result = result.with_columns(
         pl.Series(
             "Residue",
-            [_residue(i, f) for i, f in zip(inst_idxs, feat_strs)],
+            [_residue(i, f) for i, f in zip(inst_idxs, feat_strs, strict=True)],
             dtype=pl.Utf8,
         )
     )

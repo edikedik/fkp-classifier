@@ -17,7 +17,6 @@ from fkp.config import ConfigLoader
 from fkp.constants import CACHE_DIR, DEFAULT_CONFIG_PATH, HMM_DIR_ENV, MSA_PATH, PSKD_NAME
 from fkp.seq.pipeline import Pipeline
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

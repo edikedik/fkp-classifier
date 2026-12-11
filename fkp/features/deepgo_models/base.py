@@ -125,7 +125,7 @@ class BaseDeepGOModel(nn.Module):
         e = self.go_norm(self.go_embed(data[:, 2]))
         rc = th.abs(self.go_rad(data[:, 0]))
         rd = th.abs(self.go_rad(data[:, 1]))
-        re = th.abs(self.go_rad(data[:, 2]))
+        # re = th.abs(self.go_rad(data[:, 2]))
 
         sr = rc + rd
         dst = th.linalg.norm(c - d, dim=1, keepdim=True)

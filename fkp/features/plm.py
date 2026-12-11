@@ -10,10 +10,10 @@ from __future__ import annotations
 import gzip
 import hashlib
 import warnings
-from abc import abstractmethod, ABCMeta
+from abc import ABCMeta, abstractmethod
 from collections import abc
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from itertools import groupby
 from pathlib import Path
 from typing import Literal, Self
@@ -24,7 +24,7 @@ from more_itertools import constrained_batches
 from tqdm import tqdm
 
 
-class PLMType(str, Enum):
+class PLMType(StrEnum):
     """Supported PLM model types."""
 
     ESM = "esm"
@@ -229,9 +229,7 @@ class PLM(metaclass=ABCMeta):
             Embedding tensor of shape ``(seq_len, embedding_dim)`` for each
             input sequence, with special-token positions already removed.
         """
-        batches = list(
-            constrained_batches(sequences, self.max_batch_tokens, get_len=len)
-        )
+        batches = list(constrained_batches(sequences, self.max_batch_tokens, get_len=len))
         iterator = batches if no_pbar else tqdm(batches, desc="Embedding batches")
 
         self.model.eval()
@@ -242,8 +240,8 @@ class PLM(metaclass=ABCMeta):
                 token_kwargs = self._tokenize(seqs)
                 outputs = self.model(**token_kwargs, **self._forward_kwargs)
                 embeddings = outputs.last_hidden_state.cpu()
-                for seq, emb in zip(batch, embeddings):
-                    yield emb[offset: offset + len(seq)]
+                for seq, emb in zip(batch, embeddings, strict=True):
+                    yield emb[offset : offset + len(seq)]
 
     def embed_domains(
         self,
@@ -284,8 +282,7 @@ class PLM(metaclass=ABCMeta):
         """
         inputs = sorted(domain_inputs, key=lambda x: x.seq)
         groups = [
-            (parent_seq, list(group))
-            for parent_seq, group in groupby(inputs, lambda x: x.seq)
+            (parent_seq, list(group)) for parent_seq, group in groupby(inputs, lambda x: x.seq)
         ]
 
         if output_dir is not None:
@@ -293,10 +290,10 @@ class PLM(metaclass=ABCMeta):
 
         parent_seqs = (seq for seq, _ in groups)
         for (_, inputs), parent_emb in zip(
-            groups, self.embed_sequences(parent_seqs, no_pbar=no_pbar)
+            groups, self.embed_sequences(parent_seqs, no_pbar=no_pbar), strict=True
         ):
             for inp in inputs:
-                domain_emb = parent_emb[inp.domain_start: inp.domain_end]
+                domain_emb = parent_emb[inp.domain_start : inp.domain_end]
                 if agg == "mean":
                     domain_emb = domain_emb.mean(dim=0)
                 elif agg == "median":
@@ -486,9 +483,10 @@ class ProfluentE1(PLM):
             config.max_num_positions_within_seq = self.max_seq_len + special_tokens_overhead
             logger.info(
                 f"ProfluentE1: limiting max_num_positions_within_seq from 8192 to "
-                f"{config.max_num_positions_within_seq} (max_seq_len={self.max_seq_len} + {special_tokens_overhead} special tokens)"
+                f"{config.max_num_positions_within_seq} "
+                f"(max_seq_len={self.max_seq_len} + {special_tokens_overhead} special tokens)"
             )
-            
+
             self._model = AutoModelForMaskedLM.from_pretrained(
                 self.model_name,
                 config=config,

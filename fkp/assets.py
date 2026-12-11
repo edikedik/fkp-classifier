@@ -104,9 +104,7 @@ def fetch_hmms(
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         archive = download(url, Path(tmp) / "hmms.tar.gz", nopbar)
         if (actual := sha256sum(archive)) != sha256:
-            raise ValueError(
-                f"Checksum mismatch for {url}: expected {sha256}, got {actual}"
-            )
+            raise ValueError(f"Checksum mismatch for {url}: expected {sha256}, got {actual}")
         extracted = Path(tmp) / "hmm"
         with tarfile.open(archive) as tar:
             tar.extractall(extracted, filter="data")

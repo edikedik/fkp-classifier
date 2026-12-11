@@ -7,22 +7,21 @@ import lXtractor.chain as lxc
 import numpy as np
 import polars as pl
 import torch
-from lXtractor.util import read_fasta
 from loguru import logger
+from lXtractor.util import read_fasta
 from more_itertools.recipes import consume
-from tqdm import tqdm
 
 from fkp.config import ConfigLoader
 from fkp.constants import PSKD_NAME
 from fkp.features.deepgo import DeepGOFeatures
 from fkp.features.lxt import lXFeatures
-from fkp.features.plm import DomainInput, ANKH3
-from fkp.ml.model import load_ensembles, DEFAULT_MODELS_DIR, sanitize_feature_names
+from fkp.features.plm import ANKH3, DomainInput
+from fkp.ml.model import DEFAULT_MODELS_DIR, load_ensembles, sanitize_feature_names
 from fkp.seq.pipeline import Pipeline
 from fkp.seq.proteome import read_fasta_gz
 
 MAX_SEQ_LENGTH = 1024
-SeqList: t.TypeAlias = lxc.ChainList[lxc.ChainSequence]
+type SeqList = lxc.ChainList[lxc.ChainSequence]
 
 
 def _iter_domain_inputs(domains: SeqList) -> abc.Iterator[DomainInput]:
@@ -290,7 +289,7 @@ def extract_features(
     # Stack columns directly to avoid join row-explosion for non-unique HitIDs.
     features_df = pl.concat([dfs[0]] + [df.drop("HitID") for df in dfs[1:]], how="horizontal")
     sanitized = sanitize_feature_names(features_df.columns)
-    return features_df.rename(dict(zip(features_df.columns, sanitized)))
+    return features_df.rename(dict(zip(features_df.columns, sanitized, strict=True)))
 
 
 def inference_pipeline(

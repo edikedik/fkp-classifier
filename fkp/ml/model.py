@@ -33,12 +33,12 @@ def sanitize_feature_names(feature_names: list[str]) -> list[str]:
     list[str]
         Sanitized feature names
     """
-    special_chars = ['[', ']', '{', '}', ':', '"', ',', '\\']
+    special_chars = ["[", "]", "{", "}", ":", '"', ",", "\\"]
     sanitized = []
     for name in feature_names:
         sanitized_name = name
         for char in special_chars:
-            sanitized_name = sanitized_name.replace(char, '_')
+            sanitized_name = sanitized_name.replace(char, "_")
         sanitized.append(sanitized_name)
     return sanitized
 
@@ -156,7 +156,7 @@ def _iter_attribution_rows(
     pbar
         Optional tqdm progress bar; updated once per (model, instance) pair.
     """
-    for model_idx, explainer in zip(model_indices, explainers):
+    for model_idx, explainer in zip(model_indices, explainers, strict=True):
         for inst_idx in range(len(x)):
             iv = _explain_one(explainer, x[inst_idx], budget)
             yield from (
@@ -232,9 +232,7 @@ class ModelEnsemble:
 
         model_paths = sorted(p for p in model_dir.iterdir() if p.suffix in {".joblib", ".ubj"})
         if not model_paths:
-            raise FileNotFoundError(
-                f"No model files (.joblib or .ubj) found in {model_dir}"
-            )
+            raise FileNotFoundError(f"No model files (.joblib or .ubj) found in {model_dir}")
 
         models = [_load_model(p) for p in model_paths]
         bg_path = model_dir / "background.npy"
@@ -251,11 +249,7 @@ class ModelEnsemble:
         # Nulls (e.g. PFPs at unaligned HMM nodes) must stay NaN, i.e. XGBoost "missing",
         # exactly as in training (benchmark_models.prepare_dataset); filling them with 0
         # shifts predictions.
-        return (
-            df.select(pl.col(self.config.features).cast(pl.Float64))
-            .fill_nan(0.0)
-            .to_numpy()
-        )
+        return df.select(pl.col(self.config.features).cast(pl.Float64)).fill_nan(0.0).to_numpy()
 
     def _resolve_background(
         self,
@@ -386,9 +380,9 @@ class ModelEnsemble:
         bg = self._resolve_background(background, x)
 
         indices = (
-            list(range(len(self.models))) if model_ind is None
-            else [model_ind] if isinstance(model_ind, int)
-            else list(model_ind)
+            list(range(len(self.models)))
+            if model_ind is None
+            else [model_ind] if isinstance(model_ind, int) else list(model_ind)
         )
         selected = [self.models[i] for i in indices]
 
@@ -398,7 +392,9 @@ class ModelEnsemble:
         with tqdm(
             total=len(selected) * len(x), desc=f"[{self.name}] explaining", disable=nopbar
         ) as pbar:
-            rows = list(_iter_attribution_rows(explainers, indices, x, feature_names, budget, pbar))
+            rows = list(
+                _iter_attribution_rows(explainers, indices, x, feature_names, budget, pbar)
+            )
 
         result = pl.from_dicts(
             rows,

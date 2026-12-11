@@ -1,4 +1,4 @@
 # SPDX-FileCopyrightText: 2026-present Ivan Reveguk <ivan.reveguk@gmail.com>
 #
 # SPDX-License-Identifier: MIT
-__version__ = '0.1dev0'
+__version__ = "0.1dev0"

@@ -3,15 +3,15 @@ from __future__ import annotations
 import gzip
 import re
 import typing as t
-from abc import abstractmethod, ABCMeta
+from abc import ABCMeta, abstractmethod
 from collections import abc
 from io import StringIO
 from itertools import chain
 from pathlib import Path
 
 import lXtractor.chain as lxc
-from lXtractor.util import read_fasta
 from loguru import logger
+from lXtractor.util import read_fasta
 from more_itertools import partition
 
 _T = t.TypeVar("_T")
@@ -33,7 +33,7 @@ def select_transcripts_by_meta(
         return c.meta.get("transcript", c.name)
 
     chains = lxc.ChainList(chains)
-    for g, gg in chains.sort(get_transcript).groupby(get_transcript):
+    for _, gg in chains.sort(get_transcript).groupby(get_transcript):
         sel_transcript = max(gg, key=len)
         sel_transcript.meta["num_transcripts"] = len(gg)
         yield sel_transcript
@@ -63,9 +63,7 @@ class Proteome(metaclass=ABCMeta):
         self._prefix = f"Proteome({fasta_path.name})"
 
     @abstractmethod
-    def init_chain_sequence(
-        self, fasta_item: tuple[str, str]
-    ) -> lxc.ChainSequence | None: ...
+    def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None: ...
 
     @staticmethod
     @abstractmethod
@@ -107,14 +105,12 @@ class EnsemblProteome(Proteome):
         chains: abc.Iterable[lxc.ChainSequence],
     ) -> abc.Iterator[lxc.ChainSequence]:
         w_gene, wo_gene = partition(lambda x: x.meta["gene"] is None, chains)
-        w_gene = lxc.ChainList(w_gene).sort(lambda x: x.meta['gene'])
-        groups = w_gene.groupby(lambda x: x.meta['gene'])
+        w_gene = lxc.ChainList(w_gene).sort(lambda x: x.meta["gene"])
+        groups = w_gene.groupby(lambda x: x.meta["gene"])
         w_gene_selected = (max(gg, key=len) for _, gg in groups)
         yield from chain(w_gene_selected, wo_gene)
 
-    def init_chain_sequence(
-        self, fasta_item: tuple[str, str]
-    ) -> lxc.ChainSequence | None:
+    def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
         header, seq = fasta_item
 
         seq = validate_sequence(seq)
@@ -145,13 +141,13 @@ class EnsemblProteome(Proteome):
         cs = lxc.ChainSequence.from_string(seq, name=seq_id)
         cs.meta.update(self.file_meta)
         cs.meta.update(
-            dict(
-                gene=gene,
-                transcript=transcript,
-                protein_id=protein_id,
-                description=description,
-                header=header,
-            )
+            {
+                "gene": gene,
+                "transcript": transcript,
+                "protein_id": protein_id,
+                "description": description,
+                "header": header,
+            }
         )
         return cs
 
@@ -171,19 +167,17 @@ class NCBIProteome(Proteome):
 
         return meta
 
-    def init_chain_sequence(
-        self, fasta_item: tuple[str, str]
-    ) -> lxc.ChainSequence | None:
+    def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
         header, seq = fasta_item
 
         seq = validate_sequence(seq)
         if len(seq) == 0:
             return None
 
-        seq_id = normalize_name(header.split()[0].split(':')[0])
+        seq_id = normalize_name(header.split()[0].split(":")[0])
         cs = lxc.ChainSequence.from_string(seq, name=seq_id)
         cs.meta.update(self.file_meta)
-        cs.meta.update(dict(header=header))
+        cs.meta.update({"header": header})
         return cs
 
     def preprocess(self) -> lxc.ChainList[lxc.ChainSequence]:
@@ -217,9 +211,7 @@ class PhytozomeProteome(Proteome):
     ) -> abc.Iterator[lxc.ChainSequence]:
         yield from select_transcripts_by_meta(chains)
 
-    def init_chain_sequence(
-        self, fasta_item: tuple[str, str]
-    ) -> lxc.ChainSequence | None:
+    def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
         header, seq = fasta_item
         seq_id_original = header.split()[0]
         seq_id = normalize_name(seq_id_original)
@@ -286,9 +278,7 @@ class UniProtProteome(Proteome):
         else:
             return {"source": "UniProt"}
 
-    def init_chain_sequence(
-        self, fasta_item: tuple[str, str]
-    ) -> lxc.ChainSequence | None:
+    def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
         header, seq = fasta_item
 
         seq = validate_sequence(seq)
@@ -325,15 +315,15 @@ class UniProtProteome(Proteome):
         cs = lxc.ChainSequence.from_string(seq, name=seq_id)
         cs.meta.update(self.file_meta)
         cs.meta.update(
-            dict(
-                database=database,
-                accession=accession,
-                entry_name=entry_name,
-                organism=organism,
-                gene_name=gene_name,
-                protein_name=protein_name,
-                header=header,
-            )
+            {
+                "database": database,
+                "accession": accession,
+                "entry_name": entry_name,
+                "organism": organism,
+                "gene_name": gene_name,
+                "protein_name": protein_name,
+                "header": header,
+            }
         )
         return cs
 

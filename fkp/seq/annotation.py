@@ -2,19 +2,18 @@ from __future__ import annotations
 
 import operator as op
 from collections import abc
-from itertools import starmap
 from pathlib import Path
 
 import lXtractor.chain as lxc
 import lXtractor.ext.hmm as lxh
 import pyhmmer
 from easydict import EasyDict
+from loguru import logger
 from lXtractor.core.exceptions import NoOverlap
 from lXtractor.core.segment import Segment
 from lXtractor.util import fetch_to_file
-from loguru import logger
 from more_itertools import one
-from pyhmmer.plan7 import HMM, HMMFile, Domain, OptimizedProfile, Alignment
+from pyhmmer.plan7 import HMM, Alignment, Domain, HMMFile, OptimizedProfile
 from toolz import valmap
 from tqdm import tqdm
 
@@ -61,9 +60,7 @@ def fetch_plant_hmms():
 
 def split_plant_hmms(path: Path, verbose: bool = False):
     def make_path(hmm: HMM):
-        return (
-            PLANT_HMMS_PATH / f"{hmm.name.replace(' ', '_').replace('-', '_')}.hmm"
-        )
+        return PLANT_HMMS_PATH / f"{hmm.name.replace(' ', '_').replace('-', '_')}.hmm"
 
     split_hmm(path, make_path, verbose)
 
@@ -106,12 +103,11 @@ class Annotator:
         values = (cov_hmm, cov_seq, d.score, size, d.pvalue)
         ops = (op.ge, op.ge, op.ge, op.ge, op.lt)
 
-        criteria = starmap(
-            lambda k, v, o: self.cfg.get(k, None) is None or o(v, self.cfg[k]),
-            zip(keys, values, ops),
+        criteria = map(
+            lambda k, v, o: self.cfg.get(k, None) is None or o(v, self.cfg[k]), keys, values, ops
         )
         accepted = all(criteria)
-        criteria_fmt = ",".join("{}={:.2f}".format(k, v) for k, v in zip(keys, values))
+        # criteria_fmt = ",".join(f"{k}={v:.2f}" for k, v in zip(keys, values))
         # logger.debug(f"Criteria={criteria_fmt}. Accepted={accepted}.")
         return accepted
 
@@ -151,7 +147,7 @@ class Annotator:
             hmms_map = self.profiles[pk]
             hmms = list(hmms_map.values())
             top_hits_iter = pyhmmer.hmmer.hmmscan(dseq, hmms, cpus=self.cfg.get("num_proc", 1))
-            for top_hits, chain_seq in zip(top_hits_iter, chains):
+            for top_hits, chain_seq in zip(top_hits_iter, chains, strict=True):
                 for hit in top_hits:
                     if not hit.included:
                         continue

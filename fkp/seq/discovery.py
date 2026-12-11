@@ -3,31 +3,29 @@ from __future__ import annotations
 import operator as op
 import typing as t
 from collections import abc
-from itertools import islice, starmap
+from itertools import islice
 from pathlib import Path
 
 import lXtractor.chain as lxc
 import lXtractor.ext.hmm as lxh
 import numpy as np
 from easydict import EasyDict
-from lXtractor.ext import PyHMMer
-from lXtractor.util import read_fasta, biotite_align
 from loguru import logger
-from more_itertools import split_when, mark_ends, one
+from lXtractor.ext import PyHMMer
+from lXtractor.util import biotite_align, read_fasta
+from more_itertools import mark_ends, one, split_when
 from tqdm import tqdm
 
 from fkp.constants import MSA_PATH, PSKD_NAME
-
-_T = t.TypeVar("_T")
 
 
 def get_pskd_hmm(msa: Path = MSA_PATH, name: str = PSKD_NAME):
     return lxh.PyHMMer.from_msa(read_fasta(msa, strip_id=False), name, "amino")
 
 
-def take_n_filtered(
-    pred: abc.Callable[[_T], bool], it: abc.Iterable[_T], n
-) -> abc.Iterator[_T]:
+def take_n_filtered[T](
+    pred: abc.Callable[[T], bool], it: abc.Iterable[T], n: int
+) -> abc.Iterator[T]:
     return islice(filter(pred, it), n)
 
 
@@ -38,9 +36,9 @@ def unlink_from_parent(chains: abc.Sequence[lxc.ChainSequence]):
         chain.parent.children = chain.parent.children.filter(lambda x: x.id not in ids)
 
 
-def populate_from_segments(
-    size: int, segments: abc.Iterable[tuple[int, int, _T]], fill: t.Any = None
-) -> list[_T]:
+def populate_from_segments[T](
+    size: int, segments: abc.Iterable[tuple[int, int, T]], fill: t.Any = None
+) -> list[T]:
     """
     Populate an array of given size with values from non-overlapping segments.
 
@@ -102,9 +100,7 @@ def join_non_overlapping_hits(
     # Create segments with coordinates relative to the new segment
     # We use 0-based indexing, so we just need to adjust coordinates
     # to be relative to the new segment's start
-    segments = (
-        (hit.start - seg_start, hit.end - seg_start, hit[map_name]) for hit in hits
-    )
+    segments = ((hit.start - seg_start, hit.end - seg_start, hit[map_name]) for hit in hits)
 
     # Create the numbering array with correct size and fill the segments
     # Size is (seg_end - seg_start + 1) to include both endpoints
@@ -279,26 +275,19 @@ class PKDiscoverer:
         :return: Modifies the provided parent sequence and returns nothing.
         """
 
-        def get_ends(
-            c1: lxc.ChainSequence, c2: lxc.ChainSequence
-        ) -> tuple[int, int, int] | None:
-            c1_end_item = c1.get_closest(
-                self.assign_name, self.pyhmm.hmm.M, reverse=True
-            )
+        def get_ends(c1: lxc.ChainSequence, c2: lxc.ChainSequence) -> tuple[int, int, int] | None:
+            c1_end_item = c1.get_closest(self.assign_name, self.pyhmm.hmm.M, reverse=True)
             c2_start_item = c2.get_closest(self.assign_name, 1)
 
             if c1_end_item is None or c2_start_item is None:
                 return None
 
-            c1_end, c2_start = map(
-                lambda x: x._asdict()[self.assign_name], [c1_end_item, c2_start_item]
-            )
+            c1_end = c1_end_item._asdict()[self.assign_name]
+            c2_start = c2_start_item._asdict()[self.assign_name]
             insert_size = c2_start_item.i - c1_end_item.i + 1
             return c1_end, c2_start, insert_size
 
-        def not_directly_mergeable(
-            c1: lxc.ChainSequence, c2: lxc.ChainSequence
-        ) -> bool:
+        def not_directly_mergeable(c1: lxc.ChainSequence, c2: lxc.ChainSequence) -> bool:
             ends = get_ends(c1, c2)
             if ends is None:
                 # throw a warning?
@@ -311,9 +300,7 @@ class PKDiscoverer:
                 or insert_size > self.cfg.max_insert
             )
 
-        def not_indirectly_mergeable(
-            c1: lxc.ChainSequence, c2: lxc.ChainSequence
-        ) -> bool:
+        def not_indirectly_mergeable(c1: lxc.ChainSequence, c2: lxc.ChainSequence) -> bool:
             ends = get_ends(c1, c2)
             if ends is None:
                 # throw a warning?
@@ -336,9 +323,7 @@ class PKDiscoverer:
                 or len(overlap) > self.cfg.max_overlap
             )
 
-        def populate_meta(
-            merged_hit: lxc.ChainSequence, hits: abc.Sequence[lxc.ChainSequence]
-        ):
+        def populate_meta(merged_hit: lxc.ChainSequence, hits: abc.Sequence[lxc.ChainSequence]):
             num_nodes_covered = sum(x is not None for x in merged_hit[self.assign_name])
             cov_hmm_name = f"{self.assign_name}_cov_hmm"
             cov_seq_name = f"{self.assign_name}_cov_seq"
@@ -364,11 +349,9 @@ class PKDiscoverer:
         for split in map(lxc.ChainList, splits):
             # logger.debug(f"Merging {split} for {parent_chain}")
             try:
-                merged = join_non_overlapping_hits(
-                    parent_chain, split, self.assign_name
-                )
+                merged = join_non_overlapping_hits(parent_chain, split, self.assign_name)
                 populate_meta(merged, split)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - log and skip any failed merge
                 logger.error(
                     f"Failed to merge non-overlapping hits hits in {split}. "
                     f"Unlinking them from their parent sequence. "
@@ -376,32 +359,28 @@ class PKDiscoverer:
                 )
                 logger.exception(e)
                 unlink_from_parent(split)
-                hits = hits.filter(lambda x: x.id not in split.ids)
 
         # Second passage for indirectly mergeable hits
         hits = parent_chain.children.filter(lambda x: x.name == self.assign_name)
-        splits = filter(
-            lambda x: len(x) > 1, split_when(hits, not_indirectly_mergeable)
-        )
+        splits = filter(lambda x: len(x) > 1, split_when(hits, not_indirectly_mergeable))
         for split in map(lxc.ChainList, splits):
             try:
                 join_overlapping_hits(parent_chain, split, self.assign_name, self.pyhmm)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - log and skip any failed join
                 logger.error(
                     f"Failed to join overlapping hits hits in {split}. "
                     f"Unlinking them from their parent sequence. "
                     f"Inspect the exception below to troubleshoot."
                 )
                 logger.exception(e)
-                hits = hits.filter(lambda x: x.id not in split.ids)
 
     def post_join_filter(self, chains: abc.Sequence[lxc.ChainSequence]):
         def get_meta(c: lxc.ChainSequence, postfix: str):
             key = f"{self.assign_name}_{postfix}"
             try:
                 return float(c.meta[key])
-            except KeyError as e:
-                raise KeyError(f"No key {key} in {c}'s meta {c.meta}")
+            except KeyError:
+                raise KeyError(f"No key {key} in {c}'s meta {c.meta}") from None
 
         def accept_hit(hit: lxc.ChainSequence):
             values = (
@@ -411,9 +390,11 @@ class PKDiscoverer:
                 len(hit),
                 get_meta(hit, "pvalue"),
             )
-            criteria = starmap(
+            criteria = map(
                 lambda k, v, o: self.cfg.get(k, None) is None or o(v, self.cfg[k]),
-                zip(keys, values, ops),
+                keys,
+                values,
+                ops,
             )
             accepted = all(criteria)
             # criteria_fmt = ",".join(
@@ -426,8 +407,8 @@ class PKDiscoverer:
             for c in chains:
                 accepted_hits = c.children[self.assign_name].filter(accept_hit)
                 if accepted_hits:
-                    c.children = c.children.filter(
-                        lambda x: x.name != self.assign_name or x in accepted_hits
+                    c.children = lxc.ChainList(
+                        x for x in c.children if x.name != self.assign_name or x in accepted_hits
                     )
                     yield c
 

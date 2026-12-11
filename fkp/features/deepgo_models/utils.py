@@ -7,7 +7,6 @@ Adapted to avoid external dependencies like DGL.
 import math
 from collections import Counter, deque
 
-
 BIOLOGICAL_PROCESS = "GO:0008150"
 MOLECULAR_FUNCTION = "GO:0003674"
 CELLULAR_COMPONENT = "GO:0005575"
@@ -28,14 +27,14 @@ NAMESPACES = {
 
 def load_normal_forms(go_file: str, terms_dict: dict[str, int]):
     """Parse and load normalized ontology axioms file.
-    
+
     Parameters
     ----------
     go_file
         Path to a file with normal forms.
     terms_dict
         Dictionary with GO classes that are predicted.
-        
+
     Returns
     -------
     nf1, nf2, nf3, nf4
@@ -123,12 +122,12 @@ class Ontology:
             else:
                 min_n = min([cnt[x] for x in parents])
 
-            self.ic[go_id] = math.log(min_n / n, 2)
+            self.ic[go_id] = math.log2(min_n / n)
             self.ic_norm = max(self.ic_norm, self.ic[go_id])
 
     def get_ic(self, go_id: str) -> float:
         if self.ic is None:
-            raise Exception("Not yet calculated")
+            raise RuntimeError("Not yet calculated")
         if go_id not in self.ic:
             return 0.0
         return self.ic[go_id]
@@ -138,9 +137,9 @@ class Ontology:
 
     def load(self, filename: str, with_rels: bool) -> dict:
         """Load GO ontology from OBO file."""
-        ont = dict()
+        ont = {}
         obj = None
-        with open(filename, "r") as f:
+        with open(filename) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -148,11 +147,11 @@ class Ontology:
                 if line == "[Term]":
                     if obj is not None:
                         ont[obj["id"]] = obj
-                    obj = dict()
-                    obj["is_a"] = list()
-                    obj["part_of"] = list()
-                    obj["regulates"] = list()
-                    obj["alt_ids"] = list()
+                    obj = {}
+                    obj["is_a"] = []
+                    obj["part_of"] = []
+                    obj["regulates"] = []
+                    obj["alt_ids"] = []
                     obj["is_obsolete"] = False
                     continue
                 elif line == "[Typedef]":
@@ -162,22 +161,22 @@ class Ontology:
                 else:
                     if obj is None:
                         continue
-                    l = line.split(": ")
-                    if l[0] == "id":
-                        obj["id"] = l[1]
-                    elif l[0] == "alt_id":
-                        obj["alt_ids"].append(l[1])
-                    elif l[0] == "namespace":
-                        obj["namespace"] = l[1]
-                    elif l[0] == "is_a":
-                        obj["is_a"].append(l[1].split(" ! ")[0])
-                    elif with_rels and l[0] == "relationship":
-                        it = l[1].split()
+                    l_split = line.split(": ")
+                    if l_split[0] == "id":
+                        obj["id"] = l_split[1]
+                    elif l_split[0] == "alt_id":
+                        obj["alt_ids"].append(l_split[1])
+                    elif l_split[0] == "namespace":
+                        obj["namespace"] = l_split[1]
+                    elif l_split[0] == "is_a":
+                        obj["is_a"].append(l_split[1].split(" ! ")[0])
+                    elif with_rels and l_split[0] == "relationship":
+                        it = l_split[1].split()
                         # add all types of relationships
                         obj["is_a"].append(it[1])
-                    elif l[0] == "name":
-                        obj["name"] = l[1]
-                    elif l[0] == "is_obsolete" and l[1] == "true":
+                    elif l_split[0] == "name":
+                        obj["name"] = l_split[1]
+                    elif l_split[0] == "is_obsolete" and l_split[1] == "true":
                         obj["is_obsolete"] = True
             if obj is not None:
                 ont[obj["id"]] = obj

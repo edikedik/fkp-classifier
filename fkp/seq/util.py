@@ -5,10 +5,10 @@ from io import StringIO
 from os import PathLike
 from pathlib import Path
 
+from loguru import logger
 from lXtractor import chain as lxc
 from lXtractor.ext import fetch_uniprot
 from lXtractor.util import read_fasta
-from loguru import logger
 
 
 def read_lxt_chains(
@@ -20,14 +20,6 @@ def read_lxt_chains(
         return lxc.ChainList(chain_iter)
     else:
         return chain_iter
-
-
-def spawn_offset_child(
-    parent: lxc.ChainSequence, domain: lxc.ChainSequence
-) -> lxc.ChainSequence:
-    start = max(domain.start - BOUNDARY_OFFSET, parent.start)
-    end = min(domain.end + BOUNDARY_OFFSET, parent.end)
-    return parent.spawn_child(start, end, name=domain.name)
 
 
 def init_chains_from_uniprot_ids(

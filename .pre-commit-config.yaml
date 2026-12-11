@@ -1,0 +1,77 @@
+# Install once: `uv sync && uv run pre-commit install`
+# Run on everything: `uv run pre-commit run --all-files`
+# Bump hook versions: `uv run pre-commit autoupdate` (then align `uv.lock` for ruff/black)
+minimum_pre_commit_version: "3.2.0"
+
+# Generated, vendored, or bulk-data files that fixers should not touch
+exclude: |
+  (?x)^(
+    uv\.lock|
+    \.pyrefly-baseline\.json|
+    .*\.(fasta|fa|log)
+  )$
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: debug-statements
+      - id: detect-private-key
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+
+  # pyproject.toml schema (PEP 621) validation
+  - repo: https://github.com/abravalheri/validate-pyproject
+    rev: v0.27
+    hooks:
+      - id: validate-pyproject
+
+  # Keep uv.lock in sync with pyproject.toml
+  - repo: https://github.com/astral-sh/uv-pre-commit
+    rev: 0.13.14
+    hooks:
+      - id: uv-lock
+
+  # Lint first (autofix), then format
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7
+    hooks:
+      - id: ruff-check
+        args: [--fix, --exit-non-zero-on-fix]
+        types_or: [python, pyi]
+
+  - repo: https://github.com/psf/black-pre-commit-mirror
+    rev: 26.12.0
+    hooks:
+      - id: black
+
+  # Runs in the project env (not an isolated one) so that torch, lXtractor, etc. resolve.
+  # Config + baseline of known errors live in `[tool.pyrefly]` / `.pyrefly-baseline.json`.
+  # Checks only the staged files. Explicit paths bypass `project-includes/excludes`, so
+  # `files`/`exclude` below must mirror them. Cross-file breakage (a caller in an unstaged
+  # file) is not caught here; run `uv run pyrefly check` for the full project.
+  - repo: local
+    hooks:
+      - id: pyrefly
+        name: pyrefly
+        entry: uv run --frozen pyrefly check
+        language: system
+        types_or: [python, pyi]
+        files: ^(fkp/|scripts/setup/|scripts/training/benchmark_models\.py$)
+        exclude: |
+          (?x)^(
+            fkp/features/(esm|d_pfp)\.py|
+            fkp/ml/(checkpoint|dataset|esm|opt|trainer)\.py|
+            fkp/up2ipr\.py|
+            scripts/setup/(panther_orthologs_tmp|train_dataset_embeddings|train_dataset_orthologs)\.py
+          )$
+        require_serial: true

@@ -5,17 +5,16 @@ from collections import abc
 from functools import cached_property
 
 import lXtractor.chain as lxc
+import lXtractor.ext.hmm as lxh
 from easydict import EasyDict
+from loguru import logger
 from lXtractor.core import Segment
 from lXtractor.core.exceptions import LengthMismatch
 from lXtractor.core.segment import resolve_overlaps
 from lXtractor.util import apply
-from loguru import logger
 
-import lXtractor.ext.hmm as lxh
-
-from fkp.seq.annotation import Annotator, get_score
 from fkp.constants import HIT_SEP, PSKD_NAME
+from fkp.seq.annotation import Annotator, get_score
 from fkp.seq.discovery import PKDiscoverer
 
 
@@ -49,9 +48,7 @@ class Pipeline:
         return Annotator(self.cfg.annotation)
 
     def _apply_wrapper(self, fn, it, task):
-        yield from apply(
-            fn, it, True, task, self.cfg.num_proc, use_joblib=self.cfg.use_joblib
-        )
+        yield from apply(fn, it, True, task, self.cfg.num_proc, use_joblib=self.cfg.use_joblib)
 
     def annotate(self, chains: abc.Sequence[lxc.ChainSequence], is_plant: bool):
         keys = ["pfam_domain", "pfam_family", "pfam_motif", "kincore_pkfam"]
@@ -81,17 +78,15 @@ class Pipeline:
     ):
         groups = dict(cs.children.groupby(lambda x: tuple(x.categories)))
         for g, gg in groups.items():
-            gg_no_ov = lxc.ChainList(
-                resolve_overlaps(gg, value_fn=value_fn, max_it=1000)
-            )
+            gg_no_ov = lxc.ChainList(resolve_overlaps(gg, value_fn=value_fn, max_it=1000))
             if len(gg_no_ov) == len(gg):
                 continue
             # logger.debug(
             #     f"Group={g}, Overlapping_seqs={gg}, Non-overlapping: {gg_no_ov}"
             # )
             # logger.debug(f"Children before: {cs.children}")
-            cs.children = cs.children.filter(
-                lambda x: tuple(x.categories) != g or x in gg_no_ov
+            cs.children = lxc.ChainList(
+                x for x in cs.children if tuple(x.categories) != g or x in gg_no_ov
             ).sort(key=lambda x: x.start)
             # logger.debug(f"Children after: {cs.children}")
         return cs
@@ -103,9 +98,7 @@ class Pipeline:
         for cat in cs.children.categories:
             hits = cs.children[cat].sort(key=lambda x: x.start)
             cs.meta[f"{cat}_hits"] = HIT_SEP.join(map(fmt, hits))
-        cs.meta["hits"] = HIT_SEP.join(
-            map(fmt, cs.children.sort(key=lambda x: x.start))
-        )
+        cs.meta["hits"] = HIT_SEP.join(map(fmt, cs.children.sort(key=lambda x: x.start)))
 
         return cs
 

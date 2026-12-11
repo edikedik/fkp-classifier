@@ -23,8 +23,7 @@ def data_root() -> Path:
     root = Path(_DATA_ROOT_FILE.read_text().strip())
     if not root.is_dir():
         raise ValueError(
-            f"Data root directory does not exist: {root}. "
-            f"Check the path in {_DATA_ROOT_FILE}."
+            f"Data root directory does not exist: {root}. " f"Check the path in {_DATA_ROOT_FILE}."
         )
     return root
 
