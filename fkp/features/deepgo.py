@@ -1,3 +1,5 @@
+"""DeepGO-SE GO-term predictions from ESM2 embeddings, used as classifier features."""
+
 from __future__ import annotations
 
 from collections import abc
@@ -31,14 +33,21 @@ class DeepGOFeatures:
     data_root
         Root directory containing GO ontology, models, and terms.
     device
-        Device for computation.
+        Torch device for computation.
     batch_size
         Batch size for model inference.
     threshold
-        Prediction threshold for GO term assignment.
+        Score cutoff for GO term assignment.
     cache_dir
         Optional directory for caching ESM embeddings. If provided, embeddings
         will be saved per-sequence and reused on subsequent runs.
+
+    Attributes
+    ----------
+    go
+        Loaded Gene Ontology.
+    ent_models
+        Indices of the ensemble members used for each ontology.
     """
 
     def __init__(
@@ -48,7 +57,7 @@ class DeepGOFeatures:
         batch_size: int = 32,
         threshold: float = 0.1,
         cache_dir: str | PathLike | None = None,
-    ):
+    ) -> None:
         self.data_root = Path(data_root)
         self.device = device
         self.batch_size = batch_size
@@ -67,22 +76,22 @@ class DeepGOFeatures:
 
         # Cache for loaded models and terms
         self._terms_cache: dict[str, dict] = {}
-        self._model_cache: dict[str, list] = {}
+        self._model_cache: dict[str, list[DeepGOModel]] = {}
 
-    def _load_ontology(self):
-        """Load Gene Ontology."""
+    def _load_ontology(self) -> Ontology:
+        """Load the Gene Ontology from ``go.obo``."""
         go_file = self.data_root / "go.obo"
         if not go_file.exists():
             raise FileNotFoundError(f"GO ontology file not found: {go_file}")
         return Ontology(str(go_file), with_rels=True)
 
     def _load_terms(self, ontology: str) -> tuple[np.ndarray, dict[str, int]]:
-        """Load GO terms for specified ontology.
+        """Load (and cache) GO terms predicted for an ontology.
 
         Parameters
         ----------
         ontology
-            One of 'mf', 'bp', or 'cc'.
+            One of ``"mf"``, ``"bp"``, ``"cc"``.
 
         Returns
         -------
@@ -90,6 +99,11 @@ class DeepGOFeatures:
             Array of GO term IDs.
         terms_dict
             Mapping from GO IDs to array indices.
+
+        Raises
+        ------
+        FileNotFoundError
+            If the ontology's ``terms.pkl`` is missing.
         """
         if ontology in self._terms_cache:
             cached = self._terms_cache[ontology]
@@ -108,28 +122,61 @@ class DeepGOFeatures:
         self._terms_cache[ontology] = {"terms": terms, "terms_dict": terms_dict}
         return terms, terms_dict
 
-    def _load_normal_forms(self, ontology: str, terms_dict: dict[str, int]) -> tuple:
-        """Load GO normal forms for EL embedding."""
+    def _load_normal_forms(self, ontology: str, terms_dict: dict[str, int]) -> tuple[
+        list[tuple[int, int]],
+        list[tuple[int, int, int]],
+        list[tuple[int, int, int]],
+        list[tuple[int, int, int]],
+        dict[str, int],
+        dict[str, int],
+    ]:
+        """Load GO normal forms (``go-plus.norm``) for EL embedding.
+
+        Parameters
+        ----------
+        ontology
+            One of ``"mf"``, ``"bp"``, ``"cc"``. Unused: the file is shared.
+        terms_dict
+            Mapping from predicted GO IDs to indices.
+
+        Returns
+        -------
+        normal_forms
+            ``nf1, nf2, nf3, nf4, relations, zero_classes`` as returned by
+            ``load_normal_forms``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If ``go-plus.norm`` is missing.
+        """
         go_norm = self.data_root / "go-plus.norm"
         if not go_norm.exists():
             raise FileNotFoundError(f"GO normal forms file not found: {go_norm}")
 
         return load_normal_forms(str(go_norm), terms_dict)
 
-    def _get_models(self, ontology: str, terms_dict: dict[str, int]) -> list:
-        """Load ensemble models for specified ontology.
+    def _get_models(self, ontology: str, terms_dict: dict[str, int]) -> list[DeepGOModel]:
+        """Load (and cache) the ensemble models for an ontology.
+
+        Missing checkpoints are skipped with a warning.
 
         Parameters
         ----------
         ontology
-            One of 'mf', 'bp', or 'cc'.
+            One of ``"mf"``, ``"bp"``, ``"cc"``.
         terms_dict
-            Dictionary mapping GO terms to indices.
+            Mapping from predicted GO IDs to indices.
 
         Returns
         -------
         models
-            Loaded model instances.
+            Ensemble members in eval mode on ``device``.
+
+        Raises
+        ------
+        RuntimeError
+            If no checkpoint could be loaded.
         """
         if ontology in self._model_cache:
             return self._model_cache[ontology]
@@ -177,7 +224,7 @@ class DeepGOFeatures:
         return models
 
     def _get_embedding_cache_path(self, seq: str) -> Path | None:
-        """Get cache file path for a sequence embedding."""
+        """Return the cache path keyed by sequence hash, or ``None`` if caching is off."""
         if self.cache_dir is None:
             return None
         import hashlib
@@ -188,7 +235,9 @@ class DeepGOFeatures:
     def extract_esm_embeddings(
         self, sequences: abc.Sequence[str], nopbar: bool = False
     ) -> torch.Tensor:
-        """Extract ESM2 embeddings from sequences.
+        """Embed sequences with ESM2 (3B), mean-pooled over residues.
+
+        Sequences are truncated to 1024 tokens. Special tokens are excluded from pooling.
 
         Parameters
         ----------
@@ -200,7 +249,7 @@ class DeepGOFeatures:
         Returns
         -------
         embeddings
-            Mean-pooled ESM embeddings with shape (N, 2560).
+            Mean-pooled embeddings with shape ``(N, 2560)``.
         """
         from transformers import EsmModel, EsmTokenizer
 
@@ -276,21 +325,21 @@ class DeepGOFeatures:
         ontology: str,
         nopbar: bool = False,
     ) -> np.ndarray:
-        """Generate predictions for a specific ontology.
+        """Predict GO term scores for one ontology, averaged over the model ensemble.
 
         Parameters
         ----------
         embeddings
-            ESM embeddings tensor with shape (N, 2560).
+            ESM embeddings with shape ``(N, 2560)``.
         ontology
-            One of 'mf', 'bp', or 'cc'.
+            One of ``"mf"``, ``"bp"``, ``"cc"``.
         nopbar
             Disable progress bar.
 
         Returns
         -------
         predictions
-            Prediction array with shape (N, num_terms).
+            Scores with shape ``(N, num_terms)``.
         """
         _, terms_dict = self._load_terms(ontology)
         models = self._get_models(ontology, terms_dict)
@@ -327,21 +376,25 @@ class DeepGOFeatures:
     ) -> pl.DataFrame | dict[str, np.ndarray]:
         """Extract DeepGO predictions as features.
 
+        Unknown ontologies are skipped with a warning. Cached models of each ontology are
+        released after prediction to free memory.
+
         Parameters
         ----------
         sequences
             Protein sequences.
         ontologies
-            Ontologies to predict, subset of ('mf', 'bp', 'cc').
+            Ontologies to predict, subset of ``("mf", "bp", "cc")``.
         return_raw
-            Return raw predictions dict instead of DataFrame.
+            Return raw predictions instead of a table.
         nopbar
             Disable progress bars.
 
         Returns
         -------
         features
-            DataFrame with predictions or dict of raw predictions per ontology.
+            Table with one ``DeepGO_{ONT}_{GO_ID}`` column per term, or, if ``return_raw``,
+            arrays of shape ``(N, num_terms)`` keyed by ontology.
         """
         # Extract ESM embeddings
         logger.info(f"Extracting features for {len(sequences)} sequences")
@@ -385,7 +438,7 @@ class DeepGOFeatures:
         sequences: abc.Sequence[str],
         ontologies: abc.Sequence[str] = ("mf", "bp", "cc"),
     ) -> abc.Iterator[dict[str, list[tuple[str, str, float]]]]:
-        """Predict GO terms above threshold for each sequence.
+        """Predict GO terms scoring at or above ``threshold`` for each sequence.
 
         Parameters
         ----------
@@ -397,7 +450,7 @@ class DeepGOFeatures:
         Yields
         ------
         result
-            Dictionary per sequence with ontology -> [(term_id, term_name, score)].
+            Per-sequence mapping from ontology to ``(term_id, term_name, score)`` tuples.
         """
         predictions = self.extract_features(sequences, ontologies, return_raw=True, nopbar=False)
 

@@ -1,8 +1,7 @@
-"""Unified interface for Protein Language Model (PLM) embeddings.
+"""Unified interface for protein language model (PLM) embeddings.
 
-This module provides a unified interface for extracting embeddings from
-protein language models like ESM and ANKH3. It supports both full sequence
-embeddings and partial (domain) embeddings extracted from parent sequences.
+Wraps ESM, ANKH3, DPLM2 and Profluent E1, extracting per-residue embeddings for full
+sequences or for domains within (windowed) parent sequences.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from itertools import groupby
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 import torch
 from loguru import logger
@@ -78,8 +77,7 @@ class DomainInput:
     def make_windowed(
         cls, full_seq: str, domain_start: int, domain_end: int, max_len: int
     ) -> Self:
-        """
-        Make a windowed version of a full sequence relying on the provided domain boundaries.
+        """Window a full sequence around the provided domain boundaries.
 
         Namely, find domain center, take ``max_len // 2`` flanks around it and adjust start/end
         coordinates to be 0-based and correspond to the windowed sequence.
@@ -91,14 +89,15 @@ class DomainInput:
         domain_start
             Domain start position, 0-based.
         domain_end
-            Domain end position, 0-based.
+            Domain end position, 0-based, exclusive.
         max_len
             Maximum length of a windowed sequence.
 
         Returns
         -------
-        :class:`DomainInput` sequence.
-
+        domain_input
+            Input with domain boundaries relative to the window. The sequence is left
+            intact if it is not longer than ``max_len``.
         """
         if len(full_seq) <= max_len:
             return cls(full_seq, domain_start, domain_end)
@@ -118,10 +117,21 @@ class DomainInput:
 
 
 class PLM(metaclass=ABCMeta):
-    """Abstract base class for Protein Language Models.
+    """Abstract base class for protein language models.
 
-    This class defines the interface for PLM models. Subclasses must implement
-    model loading, tokenization, and embedding extraction.
+    Subclasses implement model loading, tokenization, and embedding extraction. The model
+    and tokenizer are loaded lazily on first access.
+
+    Parameters
+    ----------
+    model_name
+        HuggingFace model identifier. If not provided, falls back to :attr:`DEFAULT_MODEL`.
+    device
+        Device to run the model on (e.g., ``"cuda"``, ``"cuda:0"``, ``"cpu"``).
+    max_seq_len
+        Maximum sequence length for windowing.
+    max_batch_tokens
+        Maximum total sequence length per batch.
     """
 
     DEFAULT_MODEL: str = ""
@@ -133,44 +143,31 @@ class PLM(metaclass=ABCMeta):
         max_seq_len: int = 512,
         max_batch_tokens: int = 512 * 50,
     ) -> None:
-        """Initialize the PLM.
-
-        Parameters
-        ----------
-        model_name
-            HuggingFace model identifier. If not provided, will use a hardcoded
-            :attr:`DEFAULT_MODEL`.
-        device
-            Device to run the model on (e.g., "cuda", "cuda:0", "cpu").
-        max_seq_len
-            Maximum sequence length for windowing.
-        max_batch_tokens
-            Maximum total sequence length per batch.
-        """
         self.model_name = model_name or self.DEFAULT_MODEL
         self.device = device
         self.max_seq_len = max_seq_len
         self.max_batch_tokens = max_batch_tokens
 
-        self._model = None
+        self._model: torch.nn.Module | None = None
         self._tokenizer = None
 
     @property
-    def model(self):
+    def model(self) -> torch.nn.Module:
         """Lazy-load and return the model."""
         if self._model is None:
             self._load_model()
+        assert self._model is not None
         return self._model
 
     @property
-    def tokenizer(self):
-        """Lazy-load and return the tokenizer."""
+    def tokenizer(self) -> Any:
+        """Lazy-load and return the tokenizer (its type varies across PLM families)."""
         if self._tokenizer is None:
             self._load_model()
         return self._tokenizer
 
     @abstractmethod
-    def _load_model(self) -> None:
+    def _load_model(self) -> torch.nn.Module:
         """Load the model and tokenizer."""
         ...
 
@@ -193,8 +190,17 @@ class PLM(metaclass=ABCMeta):
     def _tokenize(self, sequences: list[str]) -> dict[str, torch.Tensor]:
         """Tokenize a batch of (prepared) sequences and move tensors to device.
 
-        Returns a dict of keyword arguments ready to be unpacked into the model
-        forward call.  Override in subclasses that use non-standard tokenizers.
+        Override in subclasses that use non-standard tokenizers.
+
+        Parameters
+        ----------
+        sequences
+            Sequences after :meth:`_prepare_sequences`.
+
+        Returns
+        -------
+        inputs
+            Keyword arguments ready to be unpacked into the model forward call.
         """
         tokens = self.tokenizer(sequences, truncation=False, padding=True, return_tensors="pt")
         return {
@@ -203,7 +209,7 @@ class PLM(metaclass=ABCMeta):
         }
 
     @property
-    def _forward_kwargs(self) -> dict:
+    def _forward_kwargs(self) -> dict[str, object]:
         """Extra keyword arguments forwarded to the model on each call.
 
         Override in subclasses that require additional flags (e.g.
@@ -225,9 +231,9 @@ class PLM(metaclass=ABCMeta):
 
         Yields
         ------
-        torch.Tensor
-            Embedding tensor of shape ``(seq_len, embedding_dim)`` for each
-            input sequence, with special-token positions already removed.
+        embedding
+            Tensor of shape ``(seq_len, embedding_dim)`` for each input sequence,
+            with special-token positions already removed.
         """
         batches = list(constrained_batches(sequences, self.max_batch_tokens, get_len=len))
         iterator = batches if no_pbar else tqdm(batches, desc="Embedding batches")
@@ -260,9 +266,10 @@ class PLM(metaclass=ABCMeta):
         Parameters
         ----------
         domain_inputs
-            Iterable of DomainInput objects.
+            Domains to embed, each with its (windowed) parent sequence and boundaries.
         output_dir
-            If provided, save embeddings to this directory as gzipped tensors.
+            If provided, save embeddings to this directory as gzipped tensors named
+            by :attr:`DomainInput.filename`.
         no_pbar
             Disable the progress bar.
         full_precision
@@ -276,9 +283,9 @@ class PLM(metaclass=ABCMeta):
 
         Yields
         ------
-        torch.Tensor
-            Domain embedding tensor, aggregated or per-residue depending on
-            ``agg``.
+        embedding
+            Domain embedding, aggregated or per-residue depending on ``agg``. Domains
+            are yielded grouped by parent sequence in sorted order, not input order.
         """
         inputs = sorted(domain_inputs, key=lambda x: x.seq)
         groups = [
@@ -310,7 +317,7 @@ class PLM(metaclass=ABCMeta):
         cls,
         plm_type: PLMType | Literal["esm", "ankh3"],
         model_name: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> PLM:
         """Create a PLM instance from a type string.
 
@@ -325,8 +332,13 @@ class PLM(metaclass=ABCMeta):
 
         Returns
         -------
-        PLM
-            An instance of the appropriate PLM subclass.
+        plm
+            Instance of the PLM subclass matching ``plm_type``.
+
+        Raises
+        ------
+        ValueError
+            If ``plm_type`` is not a supported PLM type.
         """
         if isinstance(plm_type, str):
             plm_type = PLMType(plm_type.lower())
@@ -346,7 +358,7 @@ class PLM(metaclass=ABCMeta):
 class ESM(PLM):
     """ESM (Evolutionary Scale Modeling) protein language model.
 
-    This class wraps FastESM or standard ESM2 models from HuggingFace.
+    Wraps FastESM or standard ESM2 models from HuggingFace.
     """
 
     DEFAULT_MODEL = "Synthyra/FastESM2_650"
@@ -370,11 +382,11 @@ class ESM(PLM):
         logger.info(f"ESM model loaded on {self.device}")
 
     def _prepare_sequences(self, sequences: list[str]) -> list[str]:
-        """ESM doesn't require special prefixes."""
+        """Return sequences unchanged; ESM needs no special prefixes."""
         return sequences
 
     def _get_token_offset(self) -> int:
-        """ESM uses BOS token at position 0."""
+        """Return 1: ESM has a BOS token at position 0."""
         return 1
 
     @property
@@ -408,11 +420,11 @@ class ANKH3(PLM):
         logger.info(f"ANKH3 model loaded on {self.device}")
 
     def _prepare_sequences(self, sequences: list[str]) -> list[str]:
-        """ANKH3 recommends [S2S] prefix for embedding extraction."""
+        """Prepend the ``[S2S]`` prefix recommended for embedding extraction."""
         return ["[S2S]" + seq for seq in sequences]
 
     def _get_token_offset(self) -> int:
-        """ANKH3 has [S2S] token at position 0."""
+        """Return 1: ANKH3 has the ``[S2S]`` token at position 0."""
         return 1
 
     @property
@@ -447,11 +459,11 @@ class DPLM2(PLM):
         logger.info(f"DPLM2 model loaded on {self.device}")
 
     def _prepare_sequences(self, sequences: list[str]) -> list[str]:
-        """DPLM2 does not require special prefixes."""
+        """Return sequences unchanged; DPLM2 needs no special prefixes."""
         return sequences
 
     def _get_token_offset(self) -> int:
-        """DPLM2 uses a BOS token at position 0."""
+        """Return 1: DPLM2 has a BOS token at position 0."""
         return 1
 
     @property
@@ -500,7 +512,7 @@ class ProfluentE1(PLM):
         logger.info(f"ProfluentE1 model loaded on {self.device}")
 
     def _prepare_sequences(self, sequences: list[str]) -> list[str]:
-        """ProfluentE1 does not require special prefixes."""
+        """Return sequences unchanged; ProfluentE1 needs no special prefixes."""
         return sequences
 
     def _tokenize(self, sequences: list[str]) -> dict[str, torch.Tensor]:
@@ -508,12 +520,12 @@ class ProfluentE1(PLM):
         return self.model.prep_tokens.get_batch_kwargs(sequences, device=self.device)
 
     @property
-    def _forward_kwargs(self) -> dict:
-        """ProfluentE1 requires ``output_hidden_states=True`` for embeddings."""
+    def _forward_kwargs(self) -> dict[str, object]:
+        """Request ``output_hidden_states=True``, required for ProfluentE1 embeddings."""
         return {"output_hidden_states": True}
 
     def _get_token_offset(self) -> int:
-        """ProfluentE1 returns embeddings without leading special-token padding."""
+        """Return 0: ProfluentE1 embeddings have no leading special token."""
         return 0
 
     @property

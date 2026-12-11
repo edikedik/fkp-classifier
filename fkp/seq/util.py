@@ -1,3 +1,5 @@
+"""Helpers for reading ``lXtractor`` chains from disk and initializing them from UniProt."""
+
 from __future__ import annotations
 
 from collections import abc
@@ -14,6 +16,22 @@ from lXtractor.util import read_fasta
 def read_lxt_chains(
     inp: Path | abc.Iterable[Path], as_chain_list: bool = False, verbose: bool = False
 ) -> abc.Iterator[lxc.ChainSequence] | lxc.ChainList[lxc.ChainSequence]:
+    """Read serialized chain sequences, recovering parent-child links.
+
+    Parameters
+    ----------
+    inp
+        Path(s) to serialized chain sequences.
+    as_chain_list
+        Materialize the chains into a ``ChainList`` instead of returning a lazy iterator.
+    verbose
+        Show a progress bar while reading.
+
+    Returns
+    -------
+    chains
+        Chain sequences read from ``inp``.
+    """
     io = lxc.ChainIO(verbose=verbose)
     chain_iter = io.read_chain_seq(inp, callbacks=[lxc.recover])
     if as_chain_list:
@@ -25,6 +43,21 @@ def read_lxt_chains(
 def init_chains_from_uniprot_ids(
     ids: PathLike | str | list[str], tag: str
 ) -> lxc.ChainList[lxc.ChainSequence]:
+    """Fetch sequences from UniProt and wrap them into chains.
+
+    Parameters
+    ----------
+    ids
+        UniProt accessions, or a path to a text file with one accession per line. A ``str``
+        is always interpreted as a path.
+    tag
+        Label stored in each chain's ``meta["tag"]``.
+
+    Returns
+    -------
+    chains
+        One chain per fetched sequence, named by its UniProt accession.
+    """
     if isinstance(ids, (PathLike, str)):
         ids = list(filter(bool, Path(ids).read_text().splitlines()))
     logger.info(f"Parsed {len(ids)} with tag {tag}.")

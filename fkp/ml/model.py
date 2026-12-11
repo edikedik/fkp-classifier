@@ -1,3 +1,5 @@
+"""Per-fold XGBoost model ensembles with prediction and shapiq-based explanation."""
+
 from __future__ import annotations
 
 import json
@@ -5,13 +7,17 @@ import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import joblib
 import numpy as np
 import numpy.typing as npt
 import polars as pl
 import xgboost as xgb
+
+if TYPE_CHECKING:
+    import shapiq
+    from tqdm import tqdm
 
 _ROOT = Path(__file__).parent.parent
 DEFAULT_MODELS_DIR = _ROOT / "resources" / "models"
@@ -20,18 +26,18 @@ DEFAULT_MODELS_DIR = _ROOT / "resources" / "models"
 def sanitize_feature_names(feature_names: list[str]) -> list[str]:
     """Sanitize feature names for LightGBM compatibility.
 
-    LightGBM does not support special JSON characters in feature names.
-    This replaces: [ ] { } : " with underscores.
+    LightGBM does not support special JSON characters in feature names. Each of
+    ``[ ] { } : " , \\`` is replaced with an underscore.
 
     Parameters
     ----------
     feature_names
-        Original feature names
+        Original feature names.
 
     Returns
     -------
-    list[str]
-        Sanitized feature names
+    sanitized
+        Feature names with special characters replaced, in the input order.
     """
     special_chars = ["[", "]", "{", "}", ":", '"', ",", "\\"]
     sanitized = []
@@ -45,14 +51,22 @@ def sanitize_feature_names(feature_names: list[str]) -> list[str]:
 
 @dataclass
 class ModelConfig:
-    """Metadata for a model ensemble loaded from config.json."""
+    """Metadata for a model ensemble loaded from ``config.json``.
+
+    Attributes
+    ----------
+    feature_type
+        Feature set the ensemble was trained on.
+    features
+        Feature names the models consume, in column order.
+    """
 
     feature_type: str  # e.g. "lxt" or "ankh3"
     features: list[str]  # Boruta-selected, sanitized feature names
 
 
 def _load_model(path: Path) -> xgb.Booster | Any:
-    """Load a single fold model, auto-detecting format by file extension."""
+    """Load a single fold model, auto-detecting format by file extension (``.ubj`` or joblib)."""
     if path.suffix == ".ubj":
         booster = xgb.Booster()
         booster.load_model(str(path))
@@ -61,7 +75,20 @@ def _load_model(path: Path) -> xgb.Booster | Any:
 
 
 def _fold_predict_proba(model: xgb.Booster | Any, x: np.ndarray) -> np.ndarray:
-    """Return positive-class probabilities for any supported model type."""
+    """Return positive-class probabilities for any supported model type.
+
+    Parameters
+    ----------
+    model
+        Native XGBoost booster or sklearn-compatible classifier.
+    x
+        Feature matrix, shape ``(n_samples, n_features)``.
+
+    Returns
+    -------
+    probabilities
+        Positive-class probabilities, shape ``(n_samples,)``.
+    """
     if isinstance(model, xgb.Booster):
         return model.predict(xgb.DMatrix(x))
     return model.predict_proba(x)[:, 1]
@@ -72,12 +99,28 @@ def _build_shapiq_explainer(
     background: np.ndarray,
     index: str,
     max_order: int,
-) -> Any:
-    """Return a shapiq explainer suited to *model*.
+) -> shapiq.Explainer:
+    """Build a shapiq explainer suited to ``model``.
 
     XGBoost native Boosters and any non-tree estimator use
     ``TabularExplainer`` with a callable wrapper; sklearn-compatible tree
     models use the faster ``TreeExplainer``.
+
+    Parameters
+    ----------
+    model
+        Fold model to explain.
+    background
+        Reference data for marginal contributions, shape ``(n_rows, n_features)``.
+    index
+        shapiq interaction index (e.g. ``"SV"``, ``"k-SII"``).
+    max_order
+        Maximum interaction order.
+
+    Returns
+    -------
+    explainer
+        Explainer bound to ``model``.
     """
     import shapiq
 
@@ -99,11 +142,27 @@ def _build_shapiq_explainer(
         )
 
 
-def _explain_one(explainer: Any, x: np.ndarray, budget: int) -> Any:
+def _explain_one(
+    explainer: shapiq.Explainer, x: np.ndarray, budget: int
+) -> shapiq.InteractionValues:
     """Call the correct ``explain`` signature depending on explainer type.
 
     ``TabularExplainer`` requires an explicit ``budget`` (coalition evaluation
     count for approximation); ``TreeExplainer`` is exact and takes none.
+
+    Parameters
+    ----------
+    explainer
+        Explainer built by :func:`_build_shapiq_explainer`.
+    x
+        Single instance, shape ``(n_features,)``.
+    budget
+        Coalition budget; ignored by ``TreeExplainer``.
+
+    Returns
+    -------
+    interactions
+        Interaction values for the instance.
     """
     import shapiq
 
@@ -113,14 +172,26 @@ def _explain_one(explainer: Any, x: np.ndarray, budget: int) -> Any:
 
 
 def _shapiq_interaction_rows(
-    iv: Any,
+    iv: shapiq.InteractionValues,
     feature_names: list[str],
 ) -> list[tuple[str, float]]:
-    """Unpack a shapiq ``InteractionValues`` object into (features_str, value) pairs.
+    """Unpack shapiq interaction values into ``(features_str, value)`` pairs.
 
     Works for any interaction order: order-1 entries produce a single feature
     name; order-k entries produce k ";"-joined feature names — matching the
     Attribution table schema expected by ``ModelEnsemble.explain``.
+
+    Parameters
+    ----------
+    iv
+        Interaction values of a single instance.
+    feature_names
+        Ordered feature names indexed by the interaction keys.
+
+    Returns
+    -------
+    rows
+        One ``(features_str, value)`` pair per non-empty coalition.
     """
     return [
         (";".join(feature_names[i] for i in key), float(iv.values[idx]))
@@ -130,13 +201,13 @@ def _shapiq_interaction_rows(
 
 
 def _iter_attribution_rows(
-    explainers: list[Any],
+    explainers: list[shapiq.Explainer],
     model_indices: list[int],
     x: np.ndarray,
     feature_names: list[str],
     budget: int,
-    pbar: Any | None = None,
-) -> Iterator[dict[str, Any]]:
+    pbar: tqdm | None = None,
+) -> Iterator[dict[str, int | float | str]]:
     """Yield attribution row dicts for every (model, instance, interaction) triple.
 
     Parameters
@@ -155,6 +226,11 @@ def _iter_attribution_rows(
         Coalition budget passed to ``TabularExplainer``.
     pbar
         Optional tqdm progress bar; updated once per (model, instance) pair.
+
+    Yields
+    ------
+    row
+        Mapping with keys ``ModelIdx``, ``InstanceIdx``, ``Features`` and ``Attribution``.
     """
     for model_idx, explainer in zip(model_indices, explainers, strict=True):
         for inst_idx in range(len(x)):
@@ -180,47 +256,54 @@ class ModelEnsemble:
 
     Parameters
     ----------
-    name:
+    name
         Identifier inferred from the directory name.
-    models:
+    models
         Per-fold trained models.
-    config:
+    config
         Feature metadata describing which columns to select for inference.
+    background
+        Reference data for :meth:`explain`, shape ``(n_rows, n_features)``.
     """
 
     def __init__(
         self,
         name: str,
-        models: list,
+        models: list[xgb.Booster | Any],
         config: ModelConfig,
         background: np.ndarray | None = None,
-    ):
+    ) -> None:
         self.name = name
         self.models = models
         self.config = config
         self.background = background
 
     @classmethod
-    def load(cls, model_dir: Path) -> ModelEnsemble:
-        """Load a ModelEnsemble from a directory.
-
-        The directory must contain:
-        - ``config.json`` with keys ``feature_type`` (str) and ``features`` (list[str])
-        - One or more model files with ``.joblib`` or ``.ubj`` extension
-
-        Optionally, a ``background.npy`` file (rows × features float array) may be
-        present; when found it is stored as ``self.background`` and used as the default
-        reference distribution for ``explain()``.
+    def load(cls, model_dir: Path) -> Self:
+        """Load an ensemble from a model directory.
 
         Parameters
         ----------
-        model_dir:
-            Path to the ensemble directory.
+        model_dir
+            Ensemble directory holding ``config.json`` (keys ``feature_type`` and
+            ``features``) and one or more ``.joblib`` / ``.ubj`` fold model files,
+            loaded in sorted filename order.
+
+        Returns
+        -------
+        ensemble
+            Ensemble named after ``model_dir``.
 
         Raises
         ------
         FileNotFoundError
             If ``config.json`` or model files are missing.
+
+        Notes
+        -----
+        An optional ``background.npy`` (rows × features float array) is stored as
+        ``background`` and used as the default reference distribution for
+        :meth:`explain`.
         """
         config_path = model_dir / "config.json"
         if not config_path.exists():
@@ -240,6 +323,15 @@ class ModelEnsemble:
         return cls(model_dir.name, models, config, background)
 
     def _select_features(self, df: pl.DataFrame) -> np.ndarray:
+        """Return the ``config.features`` columns of ``df`` as a float matrix.
+
+        NaN values become 0, whereas nulls stay NaN (XGBoost "missing").
+
+        Raises
+        ------
+        ValueError
+            If any required feature column is absent from ``df``.
+        """
         missing = [f for f in self.config.features if f not in df.columns]
         if missing:
             raise ValueError(
@@ -256,6 +348,20 @@ class ModelEnsemble:
         background: pl.DataFrame | npt.NDArray[np.floating] | Literal["default"],
         fallback: np.ndarray,
     ) -> np.ndarray:
+        """Resolve the ``background`` argument of :meth:`explain` to a feature matrix.
+
+        Parameters
+        ----------
+        background
+            ``"default"`` for the saved ``background.npy``, otherwise user-provided data.
+        fallback
+            Matrix used when ``"default"`` is requested but no saved background exists.
+
+        Returns
+        -------
+        reference
+            Reference matrix, shape ``(n_rows, n_features)``.
+        """
         if isinstance(background, str):
             saved = self.background
             if saved is None:
@@ -277,13 +383,13 @@ class ModelEnsemble:
 
         Parameters
         ----------
-        df:
+        df
             DataFrame containing at least the columns in ``config.features``.
 
         Returns
         -------
-        np.ndarray
-            Shape ``(n_folds, n_samples)`` — one probability vector per fold.
+        probabilities
+            Array of shape ``(n_folds, n_samples)``: one probability vector per fold.
         """
         x = self._select_features(df)
         return np.stack([_fold_predict_proba(m, x) for m in self.models], axis=0)
@@ -293,31 +399,33 @@ class ModelEnsemble:
 
         Parameters
         ----------
-        df:
+        df
             DataFrame containing at least the columns in ``config.features``.
-            Extra columns are ignored. NaN and null values are filled with 0.
+            Extra columns are ignored. NaN values are filled with 0; nulls are
+            passed to the models as missing.
 
         Returns
         -------
-        np.ndarray
-            Shape ``(n_samples,)`` — mean probability across folds.
+        probabilities
+            Array of shape ``(n_samples,)``: mean probability across folds.
         """
         return self.predict_proba_folds(df).mean(axis=0)
 
     def predict(self, df: pl.DataFrame, threshold: float = 0.5) -> np.ndarray:
-        """Binary predictions at the given probability threshold.
+        """Predict binary labels at the given probability threshold.
 
         Parameters
         ----------
-        df:
+        df
             DataFrame containing feature columns required by this ensemble.
-        threshold:
+        threshold
             Decision threshold for the positive class.
 
         Returns
         -------
-        np.ndarray
-            Shape ``(n_samples,)`` boolean array.
+        labels
+            Boolean array of shape ``(n_samples,)``; ``True`` where the mean
+            probability is at least ``threshold``.
         """
         return self.predict_proba(df) >= threshold
 
@@ -330,7 +438,7 @@ class ModelEnsemble:
         budget: int = 512,
         model_ind: int | list[int] | None = None,
         nopbar: bool = False,
-    ) -> tuple[pl.DataFrame, list[Any]]:
+    ) -> tuple[pl.DataFrame, list[shapiq.Explainer]]:
         """Compute per-fold, per-instance Shapley interaction attributions via shapiq.
 
         Parameters
@@ -341,7 +449,7 @@ class ModelEnsemble:
             Reference dataset for marginal contribution estimates.
             ``"default"`` uses ``self.background`` loaded from ``background.npy``
             in the model directory, falling back to ``df`` with a warning when
-            unavailable. A :class:`pl.DataFrame` is projected to the required
+            unavailable. A ``pl.DataFrame`` is projected to the required
             features; a NumPy array is used directly (must already be ordered
             to match ``config.features``).
         max_order
@@ -365,13 +473,13 @@ class ModelEnsemble:
 
         Returns
         -------
-        tuple[pl.DataFrame, list]
-            * Long-format attribution table with columns ``ModelIdx``,
-              ``InstanceIdx``, ``Features`` (";"-joined names for each
-              interaction tuple — one name for order-1, k names for order-k)
-              and ``Attribution`` (float).
-            * List of fitted shapiq explainers, one per fold model, for
-              downstream shapiq plotting.
+        attributions
+            Long-format table with columns ``ModelIdx``, ``InstanceIdx``,
+            ``Features`` (";"-joined names for each interaction tuple — one name
+            for order-1, k names for order-k) and ``Attribution`` (float).
+        explainers
+            Fitted shapiq explainers, one per selected fold model, for downstream
+            shapiq plotting.
         """
         from tqdm import tqdm
 
@@ -418,13 +526,13 @@ def load_ensembles(
 
     Parameters
     ----------
-    models_dir:
+    models_dir
         Root directory containing one subdirectory per ensemble.
 
     Returns
     -------
-    dict[str, ModelEnsemble]
-        Mapping of ensemble name (folder name) → :class:`ModelEnsemble`.
+    ensembles
+        Mapping of ensemble name (folder name) to :class:`ModelEnsemble`.
 
     Raises
     ------

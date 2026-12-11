@@ -27,7 +27,7 @@ _CHUNK_SIZE = 1 << 20
 
 
 def has_hmms(path: Path) -> bool:
-    """Check that *path* contains every annotation HMM file."""
+    """Check that ``path`` contains every annotation HMM file."""
     return all((path / name).is_file() for name in HMM_FILES.values())
 
 
@@ -41,7 +41,21 @@ def sha256sum(path: Path) -> str:
 
 
 def download(url: str, dest: Path, nopbar: bool = False) -> Path:
-    """Stream *url* into *dest*.
+    """Stream ``url`` into ``dest``.
+
+    Parameters
+    ----------
+    url
+        Address to fetch.
+    dest
+        Output file path.
+    nopbar
+        Disable the download progress bar.
+
+    Returns
+    -------
+    dest
+        Path of the downloaded file.
 
     Raises
     ------
@@ -72,7 +86,7 @@ def fetch_hmms(
     overwrite: bool = False,
     nopbar: bool = False,
 ) -> Path:
-    """Download, verify, and extract the annotation HMM bundle into *dest*.
+    """Download, verify, and extract the annotation HMM bundle into ``dest``.
 
     Parameters
     ----------
@@ -83,13 +97,13 @@ def fetch_hmms(
     sha256
         Expected SHA-256 of the bundle.
     overwrite
-        Re-download even if *dest* already holds all HMM files.
+        Re-download even if ``dest`` already holds all HMM files.
     nopbar
         Disable the download progress bar.
 
     Returns
     -------
-    Path
+    dest
         Directory containing the HMM files.
 
     Raises
@@ -122,6 +136,11 @@ def hmm_dir() -> Path:
 
     Lookup order: ``$FKP_HMM_DIR``, then ``fkp/resources/hmm`` (source checkout), then the
     user cache (downloaded if missing).
+
+    Returns
+    -------
+    path
+        Directory containing the HMM files.
 
     Raises
     ------

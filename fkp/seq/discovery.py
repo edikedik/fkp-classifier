@@ -1,3 +1,5 @@
+"""PK domain discovery with the PSKD HMM, including merging of fragmentary hits."""
+
 from __future__ import annotations
 
 import operator as op
@@ -19,17 +21,54 @@ from tqdm import tqdm
 from fkp.constants import MSA_PATH, PSKD_NAME
 
 
-def get_pskd_hmm(msa: Path = MSA_PATH, name: str = PSKD_NAME):
+def get_pskd_hmm(msa: Path = MSA_PATH, name: str = PSKD_NAME) -> lxh.PyHMMer:
+    """Build the PK domain HMM from a FASTA multiple sequence alignment.
+
+    Parameters
+    ----------
+    msa
+        FASTA file with the aligned PK domain sequences.
+    name
+        Name assigned to the HMM.
+
+    Returns
+    -------
+    pyhmm
+        ``PyHMMer`` wrapping the amino-acid HMM.
+    """
     return lxh.PyHMMer.from_msa(read_fasta(msa, strip_id=False), name, "amino")
 
 
 def take_n_filtered[T](
     pred: abc.Callable[[T], bool], it: abc.Iterable[T], n: int
 ) -> abc.Iterator[T]:
+    """Lazily take the first ``n`` items satisfying a predicate.
+
+    Parameters
+    ----------
+    pred
+        Predicate selecting items to keep.
+    it
+        Source items.
+    n
+        Maximum number of items to take.
+
+    Returns
+    -------
+    items
+        Iterator over at most ``n`` matching items.
+    """
     return islice(filter(pred, it), n)
 
 
-def unlink_from_parent(chains: abc.Sequence[lxc.ChainSequence]):
+def unlink_from_parent(chains: abc.Sequence[lxc.ChainSequence]) -> None:
+    """Detach chains from their parent's children.
+
+    Parameters
+    ----------
+    chains
+        Chains sharing a parent.
+    """
     ids = [c.id for c in chains]
     for chain in chains:
         chain.parent = None
@@ -39,36 +78,42 @@ def unlink_from_parent(chains: abc.Sequence[lxc.ChainSequence]):
 def populate_from_segments[T](
     size: int, segments: abc.Iterable[tuple[int, int, T]], fill: t.Any = None
 ) -> list[T]:
-    """
-    Populate an array of given size with values from non-overlapping segments.
+    """Populate an array of given size with values from non-overlapping segments.
 
-    This function creates an array of specified size filled with a default value,
-    then populates specific segments with provided values. It's useful for
-    combining fragments or annotations from different regions into a single array.
+    Positions not covered by any segment keep the ``fill`` value. Useful for combining
+    fragments or annotations from different regions into a single array.
 
-    :param size: Size of the resulting array.
-    :param segments: Iterable of (start, end, value) tuples, where:
-        - start: Start index (0-based, inclusive)
-        - end: End index (0-based, inclusive)
-        - value: Value to fill in the segment
-    :param fill: Default value to fill positions not covered by segments.
-    :return: List of values with segment values inserted at specified positions.
+    Parameters
+    ----------
+    size
+        Size of the resulting array.
+    segments
+        ``(start, end, value)`` tuples with 0-based inclusive ``start`` and ``end`` indices.
+        ``value`` holds the entries to place at the segment's positions.
+    fill
+        Value for positions not covered by segments.
 
-    Example:
-        .. code-block:: python
+    Returns
+    -------
+    values
+        List of ``size`` items with segment values inserted at their positions.
 
-            # Create an array of size 10 with segments at
-            # positions 0-2, 4-6, and 8-9
-            result = populate_from_segments(
-                size=10,
-                segments=[
-                    (0, 2, [101, 102, 103]),  # Positions 0, 1, 2
-                    (4, 6, [104, 105, 106]),  # Positions 4, 5, 6
-                    (8, 9, [107, 108])        # Positions 8, 9
-                ],
-                fill=None
-            )
-            # Result: [101, 102, 103, None, 104, 105, 106, None, 107, 108]
+    Examples
+    --------
+    .. code-block:: python
+
+        # Create an array of size 10 with segments at
+        # positions 0-2, 4-6, and 8-9
+        result = populate_from_segments(
+            size=10,
+            segments=[
+                (0, 2, [101, 102, 103]),  # Positions 0, 1, 2
+                (4, 6, [104, 105, 106]),  # Positions 4, 5, 6
+                (8, 9, [107, 108])        # Positions 8, 9
+            ],
+            fill=None
+        )
+        # Result: [101, 102, 103, None, 104, 105, 106, None, 107, 108]
     """
     result_array = np.full(size, fill, dtype=type(fill))
     for start, end, val in segments:
@@ -80,15 +125,27 @@ def populate_from_segments[T](
 def join_non_overlapping_hits(
     parent: lxc.ChainSequence, hits: abc.Sequence[lxc.ChainSequence], map_name: str
 ) -> lxc.ChainSequence:
-    """
-    Join hits within a parent sequence that don't overlap in their `map_name`
-    numbering.
+    """Join hits that don't overlap in their ``map_name`` numbering.
 
-    :param parent: Parent chain sequence.
-    :param hits: Hits to join produced by the same hmm annotation act and
-        existing within ``parent.children``.
-    :param map_name: Map name pointing to HMM numbering within each hit.
-    :return: A new ChainSequence with combined numbering from all hits.
+    The new child spans from the start of the first hit to the end of the last one
+    (1-based inclusive, as parent coordinates), so inserts between hits are included and
+    left without HMM numbering.
+
+    Parameters
+    ----------
+    parent
+        Parent chain sequence.
+    hits
+        Hits to join, sorted by start. Produced by the same HMM annotation run and present in
+        ``parent.children``.
+    map_name
+        Name of the HMM numbering within each hit.
+
+    Returns
+    -------
+    joined
+        New child with combined numbering, inserted in ``parent.children`` in place of the
+        original hits.
     """
     # Get the category from the first hit
     cats = hits[0].categories
@@ -139,21 +196,35 @@ def join_overlapping_hits(
     pyhmm: PyHMMer,
     boundary_offset: int = 5,
 ) -> lxc.ChainSequence | None:
-    """
-    Join hits within a parent sequence that overlap in their `map_name`
-    numberings. In contrast to :func:`join_non_overlapping_hits`, here,
-    hits are assumed to have overlaps and are therefore can't be merged
-    directly. In this case, hit sequences will be joined and the resulting
-    sequence annotated anew to infer correct non-overlapping HMM numbering.
+    """Join hits that overlap in their ``map_name`` numbering.
 
-    :param parent: Parent chain sequence.
-    :param hits: Hits to join produced by the same hmm annotation act and
-        existing within ``parent.children``.
-    :param map_name: Map name pointing to HMM numbering within each hit.
-    :param pyhmm: PyHMMer object holding the reference HMM.
+    In contrast to :func:`join_non_overlapping_hits`, the numberings cannot be merged
+    directly. Instead, hit sequences are concatenated and annotated anew to infer a
+    non-overlapping HMM numbering, which is then mapped onto the parent.
+
+    Parameters
+    ----------
+    parent
+        Parent chain sequence.
+    hits
+        Hits to join, sorted by start. Produced by the same HMM annotation run and present in
+        ``parent.children``.
+    map_name
+        Name of the HMM numbering within each hit.
+    pyhmm
+        ``PyHMMer`` holding the reference HMM.
+    boundary_offset
+        Number of extra residues taken before the first hit and after the last one when
+        building the concatenated sequence.
+
+    Returns
+    -------
+    joined
+        New child inserted in ``parent.children`` in place of the original hits, or ``None`` if
+        re-annotation does not yield exactly one hit.
     """
 
-    def iter_hit_seqs():
+    def iter_hit_seqs() -> abc.Iterator[str]:
         parent_seq = parent.seq1
         for is_first, is_last, h in mark_ends(hits):
             start = h.start - boundary_offset if is_first else h.start
@@ -195,8 +266,36 @@ def join_overlapping_hits(
 
 
 class PKDiscoverer:
-    """
-    A class for PK domain discovery.
+    """Discover PK domains with a PK-domain HMM and merge fragmentary hits.
+
+    Hits are ``lxc.ChainSequence`` children of the searched chains, with 1-based inclusive
+    coordinates.
+
+    Parameters
+    ----------
+    cfg
+        Discovery config. Initial-hit thresholds (``min_score``, ``min_cov_hmm``,
+        ``min_cov_seq``, ``min_size``) are read from its ``annotation`` block if present,
+        otherwise from the top level. ``max_insert`` and ``max_overlap`` control hit merging.
+        Top-level ``min_cov_hmm``, ``min_cov_seq``, ``min_score``, ``min_size`` (lower bounds)
+        and ``max_pvalue`` (strict upper bound) drive :meth:`post_join_filter`; unset ones
+        are not applied.
+    pyhmm
+        ``PyHMMer`` or an HMM input accepted by it, describing the PK domain. ``None`` loads
+        the default PSKD HMM.
+    assign_name
+        Name given to discovered domains and to their HMM numbering.
+
+    Attributes
+    ----------
+    cfg
+        Discovery config.
+    ann_cfg
+        Config block with the initial-hit and merge-fragment thresholds.
+    pyhmm
+        ``PyHMMer`` used for discovery.
+    assign_name
+        Name of discovered domains.
     """
 
     def __init__(
@@ -204,11 +303,7 @@ class PKDiscoverer:
         cfg: EasyDict,
         pyhmm: lxh.PyHMMer | lxh._HmmInpT | None,
         assign_name: str = PSKD_NAME,
-    ):
-        """
-        :param pyhmm: PyHMMer object with HMM of a PK domain.
-        :param assign_name: Internal domain name.
-        """
+    ) -> None:
         self.cfg = cfg
         # Initial-hit and merge-fragment-floor thresholds live in the nested
         # ``annotation`` block (loose); top-level ``cfg`` holds the structural
@@ -228,13 +323,22 @@ class PKDiscoverer:
         strip_hmm_ord: bool = True,
         silent: bool = True,
     ) -> abc.Iterator[lxc.ChainSequence]:
-        """
-        Run initial domain annotation. A basic wrapper around :meth:`PyHMMer.annotate`.
+        """Run initial domain annotation, wrapping :meth:`PyHMMer.annotate`.
 
-        :param chains: Candidate chain sequences.
-        :param strip_hmm_ord: Strip hit numeration if multiple hits are found
-            in the same sequence. Eg, ``"PSKD_1" -> "PSKD"``.
-        :return: An iterator over chain sequence hits.
+        Parameters
+        ----------
+        chains
+            Candidate chain sequences.
+        strip_hmm_ord
+            Strip hit numeration if multiple hits are found in the same sequence. Eg,
+            ``"PSKD_1" -> "PSKD"``.
+        silent
+            Show no progress bar.
+
+        Yields
+        ------
+        hit
+            Chain sequence hit, spawned as a child of its parent chain.
         """
         if not silent:
             chains = tqdm(chains, desc="PK annotation")
@@ -257,22 +361,20 @@ class PKDiscoverer:
         self,
         parent_chain: lxc.ChainSequence,
     ) -> None:
-        """
-        Oftentimes large inserts cause fragmentary hits. This method attempts
-        to join such fragments. There are two round of joining:
+        """Join fragmentary hits caused by large inserts, modifying the chain in place.
 
-            #. For directly mergeable hits having continuous HMM numbering.
-            #. For indirectly mergeable hits having HMM numbering overlaps.
+        Two rounds of joining are performed:
 
-        For the former, hits are interspersed with inserts and concatenated
-        into a single hit. For the latter, an additional annotation round
-        is executed on concatenated hit sequences (without inserts) and HMM
-        numbering is then transferred to a hit variant that has the original
-        inserts.
+            #. Directly mergeable hits with continuous HMM numbering are interspersed with
+               inserts and concatenated into a single hit.
+            #. Indirectly mergeable hits with overlapping HMM numbering are re-annotated
+               after concatenation without inserts. The resulting HMM numbering is then
+               transferred to a hit variant that has the original inserts.
 
-        :param parent_chain: Chain whose hits should be joined. Hits are found
-            via :attr:`assign_name`.
-        :return: Modifies the provided parent sequence and returns nothing.
+        Parameters
+        ----------
+        parent_chain
+            Chain whose hits (children named :attr:`assign_name`) should be joined.
         """
 
         def get_ends(c1: lxc.ChainSequence, c2: lxc.ChainSequence) -> tuple[int, int, int] | None:
@@ -323,7 +425,9 @@ class PKDiscoverer:
                 or len(overlap) > self.cfg.max_overlap
             )
 
-        def populate_meta(merged_hit: lxc.ChainSequence, hits: abc.Sequence[lxc.ChainSequence]):
+        def populate_meta(
+            merged_hit: lxc.ChainSequence, hits: abc.Sequence[lxc.ChainSequence]
+        ) -> None:
             num_nodes_covered = sum(x is not None for x in merged_hit[self.assign_name])
             cov_hmm_name = f"{self.assign_name}_cov_hmm"
             cov_seq_name = f"{self.assign_name}_cov_seq"
@@ -374,15 +478,40 @@ class PKDiscoverer:
                 )
                 logger.exception(e)
 
-    def post_join_filter(self, chains: abc.Sequence[lxc.ChainSequence]):
-        def get_meta(c: lxc.ChainSequence, postfix: str):
+    def post_join_filter(
+        self, chains: abc.Sequence[lxc.ChainSequence]
+    ) -> lxc.ChainList[lxc.ChainSequence]:
+        """Keep only joined hits passing the strict thresholds from the top-level config.
+
+        Thresholds are ``min_cov_hmm``, ``min_cov_seq``, ``min_score``, ``min_size`` (hit
+        length) and ``max_pvalue``. Rejected hits are removed from chain children, and chains
+        left without accepted hits are dropped.
+
+        Parameters
+        ----------
+        chains
+            Chains with hits named :attr:`assign_name`, each having ``{assign_name}_cov_hmm``,
+            ``_cov_seq``, ``_score`` and ``_pvalue`` in its ``meta``.
+
+        Returns
+        -------
+        chains
+            Chains with at least one accepted hit.
+
+        Raises
+        ------
+        KeyError
+            If a hit lacks any of the required ``meta`` entries.
+        """
+
+        def get_meta(c: lxc.ChainSequence, postfix: str) -> float:
             key = f"{self.assign_name}_{postfix}"
             try:
                 return float(c.meta[key])
             except KeyError:
                 raise KeyError(f"No key {key} in {c}'s meta {c.meta}") from None
 
-        def accept_hit(hit: lxc.ChainSequence):
+        def accept_hit(hit: lxc.ChainSequence) -> bool:
             values = (
                 get_meta(hit, "cov_hmm"),
                 get_meta(hit, "cov_seq"),
@@ -403,7 +532,7 @@ class PKDiscoverer:
             # logger.debug(f"Criteria={criteria_fmt}. Accepted={accepted}.")
             return accepted
 
-        def iter_accepted():
+        def iter_accepted() -> abc.Iterator[lxc.ChainSequence]:
             for c in chains:
                 accepted_hits = c.children[self.assign_name].filter(accept_hit)
                 if accepted_hits:

@@ -58,6 +58,8 @@ dev = [
     "ruff",
     # Tests (see tests/)
     "pytest>=8.0",
+    "types-tqdm",
+    "types-PyYAML"
 ]
 
 [[tool.uv.index]]

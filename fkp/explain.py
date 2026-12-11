@@ -1,3 +1,5 @@
+"""Shapley attribution pipeline for FKP ensembles, with feature and GO-term annotations."""
+
 from __future__ import annotations
 
 import json
@@ -5,7 +7,7 @@ import re
 from collections import abc, defaultdict
 from functools import cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import lXtractor.chain as lxc
 import numpy as np
@@ -20,6 +22,9 @@ from fkp.constants import GO_TERMS_PATH, PSKD_NAME
 from fkp.inference import extract_features, resolve_seqs
 from fkp.ml.model import DEFAULT_MODELS_DIR, load_ensembles
 from fkp.seq.pipeline import Pipeline
+
+if TYPE_CHECKING:
+    import shapiq
 
 type SeqList = lxc.ChainList[lxc.ChainSequence]
 
@@ -42,11 +47,11 @@ def enrich_attributions(
     * ``HitID`` — domain identifier from ``features_df``.
     * ``Proba`` — fold model's predicted probability joined on
       ``(ModelIdx, InstanceIdx)``.
-    * ``FeatureValue`` — raw feature value(s) for the instance; ";"-joined for
+    * ``FeatureValues`` — raw feature value(s) for the instance; ";"-joined for
       coalition (order-k > 1) entries.
     * ``Residue`` — for PFP features: the amino acid at the structural alignment
-      position; ";"-joined for PFP coalitions; ``null`` for non-PFP entries.
-    * ``GOName`` — human-readable GO term name from :func:`go_info`; ``null``
+      position; ";"-joined for PFP coalitions; empty for non-PFP entries.
+    * ``GOName`` — human-readable GO term name from ``go_terms.json``; empty
       for non-GO features or coalition entries.
     * ``GODescription`` — GO term definition string; only present when
       ``go_desc=True``.
@@ -54,25 +59,24 @@ def enrich_attributions(
     Parameters
     ----------
     attr
-        Long-format attribution table from
-        :meth:`~fkp.ml.model.ModelEnsemble.explain`.
+        Long-format attribution table from ``ModelEnsemble.explain``.
     features_df
-        Feature DataFrame whose row order matches the ``InstanceIdx`` values
+        Feature table whose row order matches the ``InstanceIdx`` values
         in ``attr``; must include a ``HitID`` column.
-    predictions
-        DataFrame with columns ``ModelIdx`` (Int32), ``InstanceIdx`` (Int32),
-        and ``Proba`` (Float32). Joined on ``(ModelIdx, InstanceIdx)``.
     domains
         Domain sequences in the same order as ``features_df`` rows; used for
         PFP residue annotation.
+    predictions
+        Fold probabilities with 32-bit integer ``ModelIdx`` and ``InstanceIdx`` columns and
+        a 32-bit float ``Proba`` column; joined to ``attr`` on ``(ModelIdx, InstanceIdx)``.
     go_desc
         When ``True``, add a ``GODescription`` column with the GO term's
         definition string.
 
     Returns
     -------
-    pl.DataFrame
-        Enriched attribution table.
+    enriched
+        Attribution table with the columns listed above.
     """
 
     def _get_go(feat_name: str, term_mapping: dict[str, dict[str, str]]) -> tuple[str, str]:
@@ -103,7 +107,7 @@ def enrich_attributions(
         return features_df.row(inst_idx, named=True)
 
     @cache
-    def _dom_map(inst_idx: int) -> dict:
+    def _dom_map(inst_idx: int) -> dict[abc.Hashable, Any]:
         return one(domains[hit_ids[inst_idx]]).get_map(PSKD_NAME, "seq1")
 
     def _feat_val(inst_idx: int, coal: str) -> str:
@@ -174,18 +178,18 @@ def explain_pipeline(
     model_ind: int | list[int] | None = None,
     nopbar: bool = False,
     go_desc: bool = False,
-) -> tuple[pl.DataFrame, list[Any]]:
+) -> tuple[pl.DataFrame, list[shapiq.Explainer]]:
     """Run the FKP explanation pipeline on a set of protein sequences.
 
     Discovers PSKD domains, extracts features, computes per-fold Shapley
-    attributions via :meth:`~fkp.ml.model.ModelEnsemble.explain`, and
-    enriches the result with feature values and optional annotations.
+    attributions via ``ModelEnsemble.explain``, and enriches the result with
+    feature values and optional annotations.
 
     Parameters
     ----------
     seqs
         Sequences or pre-discovered domains; same accepted forms as
-        :func:`~fkp.inference.inference_pipeline`.
+        ``fkp.inference.inference_pipeline``.
     model_key
         Key identifying the ensemble under ``models_dir``.
     models_dir
@@ -204,7 +208,7 @@ def explain_pipeline(
         Maximum tokens per batch for PLM inference.
     background
         Reference distribution for Shapley estimates; passed through to
-        :meth:`~fkp.ml.model.ModelEnsemble.explain`.
+        ``ModelEnsemble.explain``.
     max_order
         Maximum interaction order (1 = standard Shapley values).
     index
@@ -217,15 +221,16 @@ def explain_pipeline(
         Suppress the tqdm progress bar.
     go_desc
         When ``True``, add a ``GODescription`` column with the GO term's
-        definition string (passed through to :func:`enrich_attributions`).
+        definition string (passed through to ``enrich_attributions``).
 
     Returns
     -------
-    tuple[pl.DataFrame, list]
-        * Enriched long-format attribution table (see
-          :func:`enrich_attributions` for column details).
-        * Fitted shapiq explainer objects, one per explained fold model, for
-          downstream shapiq plotting.
+    attributions
+        Enriched long-format attribution table (see ``enrich_attributions`` for column
+        details). Empty if no domains were discovered.
+    explainers
+        Fitted shapiq explainers, one per explained fold model, for downstream shapiq
+        plotting.
     """
     domains = resolve_seqs(seqs, pipeline)
     model = load_ensembles(models_dir)[model_key]

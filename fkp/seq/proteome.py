@@ -1,3 +1,5 @@
+"""Readers turning Ensembl, NCBI, Phytozome and UniProt proteome FASTA files into chains."""
+
 from __future__ import annotations
 
 import gzip
@@ -17,8 +19,21 @@ from more_itertools import partition
 _T = t.TypeVar("_T")
 
 
-def read_fasta_gz(p: Path):
-    """Read FASTA file from gzip archive."""
+def read_fasta_gz(p: Path) -> abc.Iterator[tuple[str, str]]:
+    """Read records from a gzipped FASTA file.
+
+    Parameters
+    ----------
+    p
+        Path to the ``.gz`` file.
+
+    Yields
+    ------
+    header
+        Full header line without the leading ``>``.
+    sequence
+        Sequence with line breaks removed.
+    """
     with gzip.open(p, "rb") as f:
         text = f.read().decode("utf-8")
         yield from read_fasta(StringIO(text), strip_id=False)
@@ -26,8 +41,22 @@ def read_fasta_gz(p: Path):
 
 def select_transcripts_by_meta(
     chains: abc.Iterable[lxc.ChainSequence],
-) -> abc.Iterable[lxc.ChainSequence]:
-    """Select longest transcript for each gene."""
+) -> abc.Iterator[lxc.ChainSequence]:
+    """Select the longest chain among those sharing a transcript key.
+
+    The key is ``meta["transcript"]``, falling back to the chain name. Selected chains get
+    ``meta["num_transcripts"]`` set to the size of their group.
+
+    Parameters
+    ----------
+    chains
+        Chains to select from.
+
+    Yields
+    ------
+    chain
+        Longest chain of each group.
+    """
 
     def get_transcript(c: lxc.ChainSequence) -> str:
         return c.meta.get("transcript", c.name)
@@ -40,12 +69,26 @@ def select_transcripts_by_meta(
 
 
 def normalize_name(name: str) -> str:
-    """Normalize sequence name by replacing problematic characters."""
+    """Replace ``|``, backslashes and spaces in a sequence name with underscores."""
     return name.replace("|", "_").replace("\\", "_").replace(" ", "_")
 
 
 def validate_sequence(seq: str) -> str:
-    """Validate and clean protein sequence."""
+    """Clean a protein sequence and warn about unexpected residues.
+
+    Removes a trailing stop symbol (``*``) and upper-cases the sequence. Residues outside the
+    20 standard amino acids and ``X`` are logged but kept.
+
+    Parameters
+    ----------
+    seq
+        Raw protein sequence.
+
+    Returns
+    -------
+    sequence
+        Cleaned upper-case sequence.
+    """
     seq = seq.removesuffix("*")
     valid_aa = set("ACDEFGHIKLMNPQRSTVWYX")
     invalid_chars = set(seq.upper()) - valid_aa
@@ -55,7 +98,26 @@ def validate_sequence(seq: str) -> str:
 
 
 class Proteome(metaclass=ABCMeta):
-    def __init__(self, fasta_path: Path):
+    """Base class for readers of a proteome FASTA file.
+
+    Subclasses define how file names and FASTA records of a given database are parsed.
+
+    Parameters
+    ----------
+    fasta_path
+        Proteome FASTA file, optionally gzipped.
+
+    Attributes
+    ----------
+    fasta_path
+        Path to the FASTA file.
+    file_meta
+        File-level metadata parsed from the file name, plus ``filename`` and
+        ``parent_filename`` (name of the containing directory). Added to every chain's
+        ``meta``.
+    """
+
+    def __init__(self, fasta_path: Path) -> None:
         self.fasta_path = fasta_path
         self.file_meta: dict[str, t.Any] = self.parse_filename(fasta_path.name)
         self.file_meta["filename"] = fasta_path.name
@@ -63,17 +125,38 @@ class Proteome(metaclass=ABCMeta):
         self._prefix = f"Proteome({fasta_path.name})"
 
     @abstractmethod
-    def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None: ...
+    def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
+        """Convert a FASTA record into a chain sequence with parsed metadata.
+
+        Parameters
+        ----------
+        fasta_item
+            ``(header, sequence)`` pair, with the header lacking the leading ``>``.
+
+        Returns
+        -------
+        chain
+            Chain sequence, or ``None`` if the cleaned sequence is empty.
+        """
 
     @staticmethod
     @abstractmethod
-    def parse_filename(filename: str) -> dict[str, t.Any]: ...
+    def parse_filename(filename: str) -> dict[str, t.Any]:
+        """Parse file-level metadata (e.g., organism and source) from a file name."""
 
     @staticmethod
     def select_transcripts(chains: _T) -> _T:
+        """Reduce chains to one transcript per gene; by default, keep all."""
         return chains
 
     def preprocess(self) -> lxc.ChainList[lxc.ChainSequence]:
+        """Read the FASTA file and build chains, selecting transcripts.
+
+        Returns
+        -------
+        chains
+            Chains left after ``select_transcripts``.
+        """
         if self.fasta_path.name.endswith(".gz"):
             fasta_iter = read_fasta_gz(self.fasta_path)
         else:
@@ -90,6 +173,7 @@ class EnsemblProteome(Proteome):
 
     @staticmethod
     def parse_filename(filename: str) -> dict[str, t.Any]:
+        """Parse ``organism`` and ``genome_version`` from ``{organism}.{genome_version}...``."""
         parts = filename.split(".")
         organism = parts[0] if parts else filename
 
@@ -104,6 +188,18 @@ class EnsemblProteome(Proteome):
     def select_transcripts(
         chains: abc.Iterable[lxc.ChainSequence],
     ) -> abc.Iterator[lxc.ChainSequence]:
+        """Select the longest chain per ``meta["gene"]``, passing through chains without one.
+
+        Parameters
+        ----------
+        chains
+            Chains with ``meta["gene"]`` set (possibly ``None``).
+
+        Yields
+        ------
+        chain
+            Longest chain of each gene, followed by all chains lacking a gene.
+        """
         w_gene, wo_gene = partition(lambda x: x.meta["gene"] is None, chains)
         w_gene = lxc.ChainList(w_gene).sort(lambda x: x.meta["gene"])
         groups = w_gene.groupby(lambda x: x.meta["gene"])
@@ -111,6 +207,21 @@ class EnsemblProteome(Proteome):
         yield from chain(w_gene_selected, wo_gene)
 
     def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
+        """Build a chain named by the first header token.
+
+        ``gene``, ``transcript``, ``protein_id`` and ``description`` are parsed from the
+        header's ``key:value`` fields into ``meta``, together with the raw ``header``.
+
+        Parameters
+        ----------
+        fasta_item
+            ``(header, sequence)`` pair.
+
+        Returns
+        -------
+        chain
+            Chain sequence, or ``None`` if the cleaned sequence is empty.
+        """
         header, seq = fasta_item
 
         seq = validate_sequence(seq)
@@ -157,6 +268,7 @@ class NCBIProteome(Proteome):
 
     @staticmethod
     def parse_filename(filename: str) -> dict[str, t.Any]:
+        """Parse ``organism`` and ``assembly_accession`` from ``_``-separated file name."""
         parts = filename.split("_")
         organism = parts[0] if parts else filename
 
@@ -168,6 +280,19 @@ class NCBIProteome(Proteome):
         return meta
 
     def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
+        """Build a chain named by the first header token (up to the first ``:``).
+
+        Parameters
+        ----------
+        fasta_item
+            ``(header, sequence)`` pair.
+
+        Returns
+        -------
+        chain
+            Chain sequence with the raw ``header`` in ``meta``, or ``None`` if the cleaned
+            sequence is empty.
+        """
         header, seq = fasta_item
 
         seq = validate_sequence(seq)
@@ -181,6 +306,13 @@ class NCBIProteome(Proteome):
         return cs
 
     def preprocess(self) -> lxc.ChainList[lxc.ChainSequence]:
+        """Read the FASTA file, dropping chains whose header marks them as partial.
+
+        Returns
+        -------
+        chains
+            Non-partial chains left after ``select_transcripts``.
+        """
         chains = super().preprocess()
         initial_count = len(chains)
         chains = chains.filter(lambda c: "partial" not in c.meta["header"].lower())
@@ -195,6 +327,7 @@ class PhytozomeProteome(Proteome):
 
     @staticmethod
     def parse_filename(filename: str) -> dict[str, t.Any]:
+        """Parse ``organism`` and ``annotation_version`` from ``_``-separated file name."""
         parts = filename.split("_")
         organism = parts[0] if parts else filename
 
@@ -209,9 +342,26 @@ class PhytozomeProteome(Proteome):
     def select_transcripts(
         chains: abc.Iterable[lxc.ChainSequence],
     ) -> abc.Iterator[lxc.ChainSequence]:
+        """Select the longest chain per transcript key; see ``select_transcripts_by_meta``."""
         yield from select_transcripts_by_meta(chains)
 
     def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
+        """Build a chain named by the normalized first header token.
+
+        The original name goes to ``meta["name_original"]``. ``transcript`` (defaulting to the
+        normalized name), ``locus``, ``pacid`` and ``gene_name`` are parsed from the header's
+        ``key=value`` fields, when present, into ``meta``, together with the raw ``header``.
+
+        Parameters
+        ----------
+        fasta_item
+            ``(header, sequence)`` pair.
+
+        Returns
+        -------
+        chain
+            Chain sequence, or ``None`` if the cleaned sequence is empty.
+        """
         header, seq = fasta_item
         seq_id_original = header.split()[0]
         seq_id = normalize_name(seq_id_original)
@@ -266,6 +416,7 @@ class UniProtProteome(Proteome):
 
     @staticmethod
     def parse_filename(filename: str) -> dict[str, t.Any]:
+        """Parse ``proteome_id`` and ``taxon_id`` from ``UP0000..._{taxon}.*`` file names."""
         if "UP0000" in filename:
             parts = filename.split("_")
             proteome_id = parts[0]
@@ -279,6 +430,22 @@ class UniProtProteome(Proteome):
             return {"source": "UniProt"}
 
     def init_chain_sequence(self, fasta_item: tuple[str, str]) -> lxc.ChainSequence | None:
+        """Build a chain named by the UniProt accession.
+
+        Expects ``db|accession|entry_name protein name OS=... GN=...`` headers. Parsed
+        ``database``, ``accession``, ``entry_name``, ``organism``, ``gene_name`` and
+        ``protein_name`` go to ``meta``, together with the raw ``header``.
+
+        Parameters
+        ----------
+        fasta_item
+            ``(header, sequence)`` pair.
+
+        Returns
+        -------
+        chain
+            Chain sequence, or ``None`` if the cleaned sequence is empty.
+        """
         header, seq = fasta_item
 
         seq = validate_sequence(seq)
@@ -329,7 +496,20 @@ class UniProtProteome(Proteome):
 
 
 def get_proteome_class(fasta_path: Path) -> type[Proteome]:
-    """Automatically determine proteome type from file path."""
+    """Infer the proteome class from a FASTA file name.
+
+    Falls back to ``NCBIProteome`` with a warning if the file name is not recognized.
+
+    Parameters
+    ----------
+    fasta_path
+        Proteome FASTA file.
+
+    Returns
+    -------
+    proteome_class
+        ``Proteome`` subclass (not an instance) to read the file with.
+    """
     filename = fasta_path.name.lower()
 
     if "ensembl" in filename or "pep.all" in filename:

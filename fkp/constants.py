@@ -1,3 +1,5 @@
+"""Package-wide paths, names, and download locations of external resources."""
+
 import os
 from pathlib import Path
 
@@ -6,13 +8,21 @@ _DATA_ROOT_FILE = _PROJECT_ROOT / ".data_root"
 
 
 def data_root() -> Path:
-    """Resolve the data root directory from `.data_root` file in the project root.
+    """Resolve the data root directory from the ``.data_root`` file in the project root.
 
     The file should contain a single line with the absolute path to the data directory.
 
-    Raises:
-        FileNotFoundError: If `.data_root` file is missing.
-        ValueError: If the path in `.data_root` doesn't point to an existing directory.
+    Returns
+    -------
+    root
+        Existing data directory.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the ``.data_root`` file is missing.
+    ValueError
+        If the path in ``.data_root`` doesn't point to an existing directory.
     """
     if not _DATA_ROOT_FILE.exists():
         raise FileNotFoundError(

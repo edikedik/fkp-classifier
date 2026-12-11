@@ -1,3 +1,5 @@
+"""Domain discovery, feature extraction, and ensemble inference for FKP predictions."""
+
 import gzip
 import typing as t
 from collections import abc
@@ -25,6 +27,7 @@ type SeqList = lxc.ChainList[lxc.ChainSequence]
 
 
 def _iter_domain_inputs(domains: SeqList) -> abc.Iterator[DomainInput]:
+    """Yield a windowed PLM input (up to ``MAX_SEQ_LENGTH`` residues) per domain."""
     for domain in domains:
         # lXtractor uses 1-based inclusive coordinates; DomainInput.make_windowed
         # expects 0-based [start, end) so subtract 1 from start only.
@@ -34,6 +37,20 @@ def _iter_domain_inputs(domains: SeqList) -> abc.Iterator[DomainInput]:
 
 
 def features_lxt(domains: SeqList) -> tuple[pl.DataFrame, list[str]]:
+    """Extract lXt / PFP features for a list of domains.
+
+    Parameters
+    ----------
+    domains
+        Domain sequences with their parents attached.
+
+    Returns
+    -------
+    features
+        Table with a ``HitID`` column followed by the PFP feature columns.
+    feature_names
+        Names of the PFP feature columns.
+    """
     lxf = lXFeatures(ConfigLoader().lxt_features())
     df = pl.from_pandas(lxf.extract_features(domains)).rename({"ObjectID": "HitID"})
     feature_names = [c for c in df.columns if c.startswith("PFP")]
@@ -46,6 +63,27 @@ def features_ankh3(
     device: str = "cuda",
     cache_dir: Path | None = None,
 ) -> tuple[pl.DataFrame, list[str]]:
+    """Embed domains with ANKH3 (mean-pooled over the domain residues).
+
+    Parameters
+    ----------
+    domains
+        Domain sequences with their parents attached.
+    max_batch_tokens
+        Maximum tokens per batch for PLM inference.
+    device
+        Torch device string.
+    cache_dir
+        Directory with cached ``.pt.gz`` embeddings. Cached entries are loaded instead of
+        recomputed, and newly computed embeddings are saved there.
+
+    Returns
+    -------
+    features
+        Table with one ``ankh3_<i>`` column per embedding dimension and a ``HitID`` column.
+    feature_names
+        Names of the embedding columns.
+    """
     inputs = list(_iter_domain_inputs(domains))
     hit_ids = [d.id for d in domains]
 
@@ -92,7 +130,27 @@ def features_ankh3(
     return df, feature_names
 
 
-def _try_load_cached_embedding(inp: DomainInput, cache_dir: Path, out: list, idx: int) -> bool:
+def _try_load_cached_embedding(
+    inp: DomainInput, cache_dir: Path, out: list[np.ndarray | None], idx: int
+) -> bool:
+    """Load the cached embedding of ``inp`` into ``out[idx]`` if it exists.
+
+    Parameters
+    ----------
+    inp
+        Domain input whose ``filename`` identifies the cache entry.
+    cache_dir
+        Directory with cached ``.pt.gz`` embeddings.
+    out
+        Embedding slots, modified in place.
+    idx
+        Slot in ``out`` to fill.
+
+    Returns
+    -------
+    loaded
+        Whether the cache entry was found.
+    """
     path = cache_dir / inp.filename
     if not path.exists():
         return False
@@ -127,9 +185,10 @@ def features_deepgo(
 
     Returns
     -------
-    tuple[pl.DataFrame, list[str]]
-        A DataFrame with a leading ``HitID`` column followed by one column per
-        GO-term feature, and the list of feature column names.
+    features
+        Table with a leading ``HitID`` column followed by one column per GO-term feature.
+    feature_names
+        Names of the GO-term feature columns.
     """
     # Build per-domain (HitID, parent sequence) pairs in one pass.
     hit_ids = [d.id for d in domains]
@@ -168,6 +227,22 @@ def discover(
     seqs: abc.Iterable[tuple[str, str]] | Path | str,
     pipeline: Pipeline = Pipeline(ConfigLoader().pipeline()),
 ) -> tuple[SeqList, SeqList]:
+    """Discover PSKD domains in the input sequences.
+
+    Parameters
+    ----------
+    seqs
+        ``(header, sequence)`` pairs, or a path to a FASTA file (plain or ``.gz``).
+    pipeline
+        Discovery pipeline; only discovery is run (no annotation).
+
+    Returns
+    -------
+    chains
+        Parent chains with discovered domains attached as children.
+    domains
+        Discovered PSKD domains; both lists are empty if no chains were read.
+    """
     if isinstance(seqs, (str, Path)):
         if Path(seqs).name.endswith(".gz"):
             seqs = read_fasta_gz(seqs)
@@ -191,6 +266,21 @@ def resolve_seqs(
     seqs: abc.Iterable[tuple[str, str]] | Path | str | lxc.ChainList,
     pipeline: Pipeline = Pipeline(ConfigLoader().pipeline()),
 ) -> lxc.ChainList[lxc.ChainSequence]:
+    """Obtain PSKD domains from any supported input, discovering them only if needed.
+
+    Parameters
+    ----------
+    seqs
+        ``(header, sequence)`` pairs, a FASTA path, a directory of lXtractor chain files,
+        or a chain list with domains already attached. Discovery is skipped for the last two.
+    pipeline
+        Discovery pipeline, used only when discovery is run.
+
+    Returns
+    -------
+    domains
+        PSKD domains with their parents attached.
+    """
     if isinstance(seqs, lxc.ChainList):
         chains = seqs
         domains = chains.collapse_children()[PSKD_NAME]
@@ -212,6 +302,24 @@ def prepare_lxt_deepgo(
     deepgo_cache_dir: Path | None = None,
     device: str = "cuda",
 ) -> pl.DataFrame:
+    """Build the combined lXt + DeepGO feature table.
+
+    Parameters
+    ----------
+    domains
+        Domain sequences with their parents attached.
+    deepgo_data_path
+        DeepGO data directory.
+    deepgo_cache_dir
+        Cache directory for DeepGO ESM embeddings.
+    device
+        Torch device string.
+
+    Returns
+    -------
+    features
+        Table with a ``HitID`` column followed by the lXt and DeepGO feature columns.
+    """
     df_lxt, _ = features_lxt(domains)
     ddf, _ = features_deepgo(domains, deepgo_data_path, device=device, cache_dir=deepgo_cache_dir)
     return pl.concat([df_lxt, ddf.drop("HitID")], how="horizontal")
@@ -247,9 +355,8 @@ def extract_features(
 
     Returns
     -------
-    pl.DataFrame
-        Horizontally concatenated, sanitized feature DataFrame with a leading
-        ``HitID`` column.
+    features
+        Horizontally concatenated, sanitized feature table with a leading ``HitID`` column.
 
     Raises
     ------
@@ -320,7 +427,7 @@ def inference_pipeline(
         * a path/string pointing to a FASTA file (plain or ``.gz``),
         * a path/string pointing to an **existing directory** of lXtractor
           chain files (as written by ``fkp discover --fmt lxt``),
-        * a :class:`lxc.ChainList` whose members already carry PSKD child
+        * a ``lxc.ChainList`` whose members already carry PSKD child
           domains.
 
         In the last two cases domain discovery is skipped entirely.
@@ -354,11 +461,11 @@ def inference_pipeline(
 
     Returns
     -------
-    pl.DataFrame
+    predictions
         One row per discovered domain with columns: ``ParentID``,
         ``ParentHeader``, ``HitID``, optional hit/seq columns,
         ``Model_N_proba`` per fold, ``proba`` (mean), ``label``
-        (``proba >= 0.5``).
+        (``proba >= 0.5``). Empty if no domains were discovered.
     """
     domains = resolve_seqs(seqs, pipeline)
     model = load_ensembles(models_dir)[model_key]

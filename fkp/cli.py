@@ -1,9 +1,12 @@
+"""Command-line interface: ``discover``, ``infer``, ``explain``, and ``fetch-hmms`` commands."""
+
 from __future__ import annotations
 
 import gzip
 import sys
 from io import StringIO
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 import lXtractor.chain as lxc
@@ -17,19 +20,36 @@ from fkp.config import ConfigLoader
 from fkp.constants import CACHE_DIR, DEFAULT_CONFIG_PATH, HMM_DIR_ENV, MSA_PATH, PSKD_NAME
 from fkp.seq.pipeline import Pipeline
 
+if TYPE_CHECKING:
+    from collections import abc
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
 def _read_fasta_text(path: Path) -> str:
+    """Read FASTA text, decompressing ``.gz`` files."""
     if path.suffix == ".gz":
         with gzip.open(path, "rb") as f:
             return f.read().decode()
     return path.read_text()
 
 
-def _iter_chains(fasta_path: Path):
+def _iter_chains(fasta_path: Path) -> abc.Iterator[lxc.ChainSequence]:
+    """Read a FASTA file (optionally gzipped) into sequence chains.
+
+    Parameters
+    ----------
+    fasta_path
+        Path to a FASTA file; ``.gz`` is decompressed transparently.
+
+    Yields
+    ------
+    chain
+        Chain named after the first header token; the full header is stored in
+        ``meta["header"]``.
+    """
     from lXtractor.util import read_fasta
 
     text = _read_fasta_text(fasta_path)
@@ -40,13 +60,14 @@ def _iter_chains(fasta_path: Path):
 
 
 def _decode(b: bytes | str | None) -> str:
+    """Decode bytes to ``str``, mapping ``None`` to an empty string."""
     if b is None:
         return ""
     return b.decode() if isinstance(b, bytes) else b
 
 
 def _load_hmm(spec: str, domain_name: str = "") -> tuple[lxh.PyHMMer, str]:
-    """Resolve an HMM spec into a :class:`PyHMMer` object and an assign name.
+    """Resolve an HMM spec into a ``PyHMMer`` object and an assign name.
 
     Accepts a path to a FASTA/MSA (builds HMM), a ``.hmm`` file (loads
     directly), or a Pfam accession string such as ``PF00069``.
@@ -56,6 +77,25 @@ def _load_hmm(spec: str, domain_name: str = "") -> tuple[lxh.PyHMMer, str]:
     - FASTA/MSA: default MSA → ``PSKD_NAME``; custom → file stem
     - .hmm file: HMM name → HMM accession → file stem
     - Pfam accession: HMM name → HMM accession → the accession string
+
+    Parameters
+    ----------
+    spec
+        Path to a FASTA/MSA or ``.hmm`` file, or a Pfam accession.
+    domain_name
+        Explicit name for discovered domains; empty to derive it from ``spec``.
+
+    Returns
+    -------
+    hmm
+        Profile HMM wrapper used for discovery.
+    name
+        Name assigned to discovered domains.
+
+    Raises
+    ------
+    click.BadParameter
+        If ``spec`` is an existing file with an unsupported extension.
     """
     from lXtractor.util import read_fasta
 
@@ -80,7 +120,19 @@ def _load_hmm(spec: str, domain_name: str = "") -> tuple[lxh.PyHMMer, str]:
     return pyhmm, domain_name or derived
 
 
-def _iter_domain_records(chains: lxc.ChainList):
+def _iter_domain_records(chains: lxc.ChainList) -> abc.Iterator[dict[str, object]]:
+    """Flatten discovered domains into per-domain table rows.
+
+    Parameters
+    ----------
+    chains
+        Parent chains with discovered domains as children.
+
+    Yields
+    ------
+    record
+        Row with parent and domain IDs, domain boundaries and sequence, and hit statistics.
+    """
     for parent in chains:
         parent_id = parent.meta.get("header", parent.id)
         for domain in parent.children:
@@ -101,6 +153,15 @@ def _iter_domain_records(chains: lxc.ChainList):
 
 
 def _warn_if_output_exists(output: Path, fmt: str) -> None:
+    """Warn when ``output`` already exists and may be overwritten.
+
+    Parameters
+    ----------
+    output
+        Intended output path.
+    fmt
+        Output format; ``"lxt"`` means ``output`` is a directory.
+    """
     if fmt == "lxt":
         if output.is_dir() and any(output.iterdir()):
             logger.warning(
@@ -116,7 +177,7 @@ def _warn_if_output_exists(output: Path, fmt: str) -> None:
 
 
 @click.group()
-def fkp():
+def fkp() -> None:
     """FKP Classifier: protein kinase domain discovery and classification."""
 
 

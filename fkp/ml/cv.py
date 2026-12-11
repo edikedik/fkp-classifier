@@ -1,54 +1,69 @@
+"""Group-aware stratified K-fold cross-validation splitter."""
+
 from __future__ import annotations
 
 from collections import Counter, abc, defaultdict
 
 import numpy as np
+import numpy.typing as npt
 from loguru import logger
 from sklearn.utils import check_random_state
 
 
 class StratifiedGroupKFold:
-    """
-    Stratified K-Fold cross-validator with grouping.
+    """Stratified K-Fold cross-validator with grouping.
 
     Provides train/test indices while ensuring:
-    1. Groups are never split between train and test sets
-    2. Class proportions are preserved in each fold (stratification)
+
+    1. Groups are never split between train and test sets.
+    2. Class proportions are preserved in each fold (stratification).
 
     Parameters
     ----------
-    n_splits : int, default=5
-        Number of folds
-    shuffle : bool, default=False
-        Whether to shuffle the data before splitting into folds
-    random_state : int or None, default=None
-        Controls randomness for reproducibility when shuffle=True
+    n_splits
+        Number of folds.
+    shuffle
+        Shuffle groups within each class before assigning them to folds.
+    random_state
+        Seed controlling reproducibility when ``shuffle=True``.
     """
 
-    def __init__(self, n_splits: int = 5, shuffle: bool = False, random_state: int | None = None):
+    def __init__(
+        self, n_splits: int = 5, shuffle: bool = False, random_state: int | None = None
+    ) -> None:
         self.n_splits = n_splits
         self.shuffle = shuffle
         self.random_state = random_state
 
-    def split(self, X, y, groups) -> abc.Iterator[tuple[np.ndarray, np.ndarray]]:
-        """
-        Generate indices to split data into training and test set.
+    def split(
+        self, X: npt.ArrayLike, y: npt.ArrayLike, groups: npt.ArrayLike
+    ) -> abc.Iterator[tuple[np.ndarray, np.ndarray]]:
+        """Generate train/test indices for each fold.
+
+        Each group is assigned to a single fold according to its dominant class,
+        so samples sharing a group never end up on both sides of a split.
 
         Parameters
         ----------
-        X : array-like
-            Training data (not used, maintained for sklearn compatibility)
-        y : array-like, shape (n_samples,)
-            Target vector with class labels
-        groups : array-like, shape (n_samples,)
-            Group labels for samples (samples with same group are kept together)
+        X
+            Training data; unused, kept for sklearn compatibility.
+        y
+            Class labels, shape ``(n_samples,)``.
+        groups
+            Group labels, shape ``(n_samples,)``. Samples with the same label are
+            kept together.
 
         Yields
         ------
-        train_indices : ndarray
-            Indices for training set
-        test_indices : ndarray
-            Indices for test set
+        train_indices
+            Indices of the training samples.
+        test_indices
+            Indices of the test samples.
+
+        Raises
+        ------
+        ValueError
+            If ``n_splits`` exceeds the number of unique groups.
         """
         # Ensure numpy arrays
         y = np.asarray(y)
@@ -144,6 +159,11 @@ class StratifiedGroupKFold:
 
             yield train_indices, test_indices
 
-    def get_n_splits(self, X=None, y=None, groups=None):
-        """Returns the number of splitting iterations in the cross-validator."""
+    def get_n_splits(
+        self,
+        X: npt.ArrayLike | None = None,
+        y: npt.ArrayLike | None = None,
+        groups: npt.ArrayLike | None = None,
+    ) -> int:
+        """Return the number of splitting iterations (arguments are sklearn-compat only)."""
         return self.n_splits

@@ -1,3 +1,5 @@
+"""Sequence clustering with CD-HIT, used to build leakage-free cross-validation groups."""
+
 from __future__ import annotations
 
 from collections import abc
@@ -10,8 +12,17 @@ from more_itertools import split_at
 
 
 def parse_cdhit(clstr_file: Path) -> list[list[str]]:
-    """
-    Parse cd-hit cluster file into a (list of lists of) clusters with seq ids.
+    """Parse a cd-hit ``.clstr`` file.
+
+    Parameters
+    ----------
+    clstr_file
+        Path to the cluster file written by cd-hit.
+
+    Returns
+    -------
+    clusters
+        Sequence IDs of each cluster, in file order.
     """
     with clstr_file.open() as f:
         return [
@@ -27,20 +38,32 @@ def cluster_cdhit(
     store: bool = True,
     threads: int = 0,
 ) -> list[int]:
-    """
-    Run cd-hit with params ``-g 1 -T 0 -M 0 -d 0``. The "word length" parameter
-    is determined based on the given `ts`.
+    """Cluster sequences with cd-hit (``-g 1 -M 0 -d 0``).
 
-    :param chains: A sequence of chain sequences. Each must have unique ID.
-    :param ts: Threshold value (`c` parameter).
-    :param cdhit_exec: Path or name of the executable.
-    :param store: Store clusters in sequence metadata.
-    :param threads: Number of threads. ``0`` means using all available cores.
-    :return: A list of sequence cluster IDs.
+    The word length (``-n``) is chosen from ``ts``.
+
+    Parameters
+    ----------
+    chains
+        Chain sequences or ``(id, sequence)`` tuples. Each must have a unique ID.
+    ts
+        Sequence identity threshold (cd-hit ``-c``) in ``[0, 1]``.
+    cdhit_exec
+        Path or name of the cd-hit executable.
+    store
+        Store cluster IDs in chain metadata under ``C_{int(ts * 100)}``.
+    threads
+        Number of threads. ``0`` means using all available cores.
+
+    Returns
+    -------
+    cluster_ids
+        1-based cluster ID of each input sequence, in input order.
     """
 
-    def get_word_length():
-        """
+    def get_word_length() -> int:
+        """Select cd-hit word length by identity threshold.
+
         -n 5 for thresholds 0.7 ~ 1.0
         -n 4 for thresholds 0.6 ~ 0.7
         -n 3 for thresholds 0.5 ~ 0.6
