@@ -47,7 +47,7 @@ class DeepGOFeatures:
         device: str = "cpu",
         batch_size: int = 32,
         threshold: float = 0.1,
-        cache_dir: str | PathLike = None,
+        cache_dir: str | PathLike | None = None,
     ):
         self.data_root = Path(data_root)
         self.device = device
@@ -135,7 +135,7 @@ class DeepGOFeatures:
             return self._model_cache[ontology]
 
         # Load normal forms
-        nf1, nf2, nf3, nf4, relations, zero_classes = self._load_normal_forms(ontology, terms_dict)
+        _, _, _, _, relations, zero_classes = self._load_normal_forms(ontology, terms_dict)
 
         n_terms = len(terms_dict)
         n_rels = len(relations)
@@ -202,7 +202,7 @@ class DeepGOFeatures:
         embeddings
             Mean-pooled ESM embeddings with shape (N, 2560).
         """
-        from transformers import EsmTokenizer, EsmModel
+        from transformers import EsmModel, EsmTokenizer
 
         # Check cache and identify sequences to compute
         embeddings = [None] * len(sequences)
@@ -239,7 +239,7 @@ class DeepGOFeatures:
             with torch.no_grad():
                 iterator = tqdm(to_compute, desc="Extracting ESM embeddings", disable=nopbar)
 
-                for idx, seq in zip(to_compute_idx, iterator):
+                for idx, seq in zip(to_compute_idx, iterator, strict=True):
                     # Tokenize and encode
                     inputs = tokenizer(
                         seq,
@@ -292,7 +292,7 @@ class DeepGOFeatures:
         predictions
             Prediction array with shape (N, num_terms).
         """
-        terms, terms_dict = self._load_terms(ontology)
+        _, terms_dict = self._load_terms(ontology)
         models = self._get_models(ontology, terms_dict)
 
         n_samples = embeddings.shape[0]

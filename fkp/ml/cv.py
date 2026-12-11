@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import abc, defaultdict, Counter
+from collections import Counter, abc, defaultdict
 
 import numpy as np
 from loguru import logger
@@ -25,9 +25,7 @@ class StratifiedGroupKFold:
         Controls randomness for reproducibility when shuffle=True
     """
 
-    def __init__(
-        self, n_splits: int = 5, shuffle: bool = False, random_state: int | None = None
-    ):
+    def __init__(self, n_splits: int = 5, shuffle: bool = False, random_state: int | None = None):
         self.n_splits = n_splits
         self.shuffle = shuffle
         self.random_state = random_state
@@ -58,13 +56,9 @@ class StratifiedGroupKFold:
 
         # Check that we have enough groups
         unique_groups = np.unique(groups)
-        logger.debug(
-            f"Number of unique groups: {len(unique_groups)}, n_splits: {self.n_splits}"
-        )
+        logger.debug(f"Number of unique groups: {len(unique_groups)}, n_splits: {self.n_splits}")
         if self.n_splits > len(unique_groups):
-            raise ValueError(
-                f"n_splits={self.n_splits} > number of groups={len(unique_groups)}"
-            )
+            raise ValueError(f"n_splits={self.n_splits} > number of groups={len(unique_groups)}")
 
         # Initialize random state
         rng = check_random_state(self.random_state)
@@ -94,10 +88,9 @@ class StratifiedGroupKFold:
 
         # Log class distribution
         class_counts = Counter(y)
+        group_counts = {k: len(v) for k, v in groups_by_class.items()}
         logger.debug(f"Class distribution: {dict(class_counts)}")
-        logger.debug(
-            f"Groups by class: {dict((k, len(v)) for k, v in groups_by_class.items())}"
-        )
+        logger.debug(f"Groups by class: {group_counts}")
 
         # Shuffle groups within each class if requested
         if self.shuffle:
@@ -111,7 +104,7 @@ class StratifiedGroupKFold:
 
         # Distribute groups to folds using round-robin
         # assignment to maintain stratification
-        for cls, groups_list in groups_by_class.items():
+        for groups_list in groups_by_class.values():
             for i, group in enumerate(groups_list):
                 # Assign to the fold with the fewest samples
                 fold_idx = i % self.n_splits
@@ -127,8 +120,7 @@ class StratifiedGroupKFold:
         total_assigned = sum(len(indices) for indices in fold_indices)
         if total_assigned != len(y):
             logger.warning(
-                f"Not all samples assigned to folds: "
-                f"{total_assigned} assigned, {len(y)} total"
+                f"Not all samples assigned to folds: " f"{total_assigned} assigned, {len(y)} total"
             )
 
         # Generate train/test indices for each fold

@@ -61,7 +61,7 @@ class DeepGOModel(BaseDeepGOModel):
 class MLPModel(nn.Module):
     """Baseline MLP model with two fully connected layers with residual connection."""
 
-    def __init__(self, input_length, nb_gos, device, nodes: list[int] = None):
+    def __init__(self, input_length, nb_gos, device, nodes: list[int] | None = None):
         super().__init__()
         if nodes is None:
             nodes = [1024]
