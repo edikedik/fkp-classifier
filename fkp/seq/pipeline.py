@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import multiprocessing
+import operator as op
+import typing as t
 from collections import abc
 from functools import cached_property
 
 import lXtractor.chain as lxc
 import lXtractor.ext.hmm as lxh
-from easydict import EasyDict
 from loguru import logger
 from lXtractor.core import Segment
 from lXtractor.core.exceptions import LengthMismatch
 from lXtractor.core.segment import resolve_overlaps
 from lXtractor.util import apply
 
+from fkp.config import EasyDict
 from fkp.constants import HIT_SEP, PSKD_NAME
 from fkp.seq.annotation import Annotator, get_score
 from fkp.seq.discovery import PKDiscoverer
@@ -145,7 +147,8 @@ class Pipeline:
         """
         groups = dict(cs.children.groupby(lambda x: tuple(x.categories)))
         for g, gg in groups.items():
-            gg_no_ov = lxc.ChainList(resolve_overlaps(gg, value_fn=value_fn, max_it=1000))
+            kept = resolve_overlaps(gg, value_fn=value_fn, max_it=1000)
+            gg_no_ov = lxc.ChainList(t.cast(abc.Iterable[lxc.ChainSequence], kept))
             if len(gg_no_ov) == len(gg):
                 continue
             # logger.debug(
@@ -153,8 +156,11 @@ class Pipeline:
             # )
             # logger.debug(f"Children before: {cs.children}")
             cs.children = lxc.ChainList(
-                x for x in cs.children if tuple(x.categories) != g or x in gg_no_ov
-            ).sort(key=lambda x: x.start)
+                sorted(
+                    (x for x in cs.children if tuple(x.categories) != g or x in gg_no_ov),
+                    key=op.attrgetter("start"),
+                )
+            )
             # logger.debug(f"Children after: {cs.children}")
         return cs
 
@@ -180,9 +186,9 @@ class Pipeline:
             return f"<{hit.start}-{hit.name}-{hit.end}>"
 
         for cat in cs.children.categories:
-            hits = cs.children[cat].sort(key=lambda x: x.start)
+            hits = sorted(cs.children[cat], key=op.attrgetter("start"))
             cs.meta[f"{cat}_hits"] = HIT_SEP.join(map(fmt, hits))
-        cs.meta["hits"] = HIT_SEP.join(map(fmt, cs.children.sort(key=lambda x: x.start)))
+        cs.meta["hits"] = HIT_SEP.join(map(fmt, sorted(cs.children, key=op.attrgetter("start"))))
 
         return cs
 
@@ -229,7 +235,7 @@ class Pipeline:
         chains = self.discoverer.post_join_filter(chains)
         logger.info(f"After post-join filter: {len(chains)} chains with PKD hits.")
 
-        chains = chains.apply(self._tag_target_domains)
+        chains = chains.apply(lambda x: self._tag_target_domains(x))
 
         if just_discover:
             return chains
@@ -237,8 +243,10 @@ class Pipeline:
         if len(chains) > 0:
             self.annotate(chains, is_plant)
 
-        chains = chains.apply(self.resolve_overlaps, verbose=False, desc="", num_proc=1)
-        chains = chains.apply(self.fmt_hit_composition)
+        chains = chains.apply(
+            lambda x: self.resolve_overlaps(x), verbose=False, desc="", num_proc=1
+        )
+        chains = chains.apply(lambda x: self.fmt_hit_composition(x))
         return chains
 
 

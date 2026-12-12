@@ -139,6 +139,60 @@ def overlap() -> abc.Callable[[tuple[int, int], tuple[int, int]], int]:
     return calc
 
 
+@pytest.fixture(scope="session")
+def reference_nodes(
+    pskd_hmm: PyHMMer,
+) -> abc.Callable[[SyntheticKinase], dict[int, int]]:
+    """Factory of reference HMM numberings of synthetic kinases.
+
+    The embedded domain pieces are annotated on their own (no flanks, no insert), and the
+    resulting nodes are keyed by the residues' positions in the full chain. Independent of
+    hit joining, so it serves as ground truth. It can't number residues the bare domain lacks,
+    so compare away from fragment boundaries.
+    """
+
+    def calc(kinase: SyntheticKinase) -> dict[int, int]:
+        chain = kinase.chain
+        seq = "".join(chain.seq1[a - chain.start : b - chain.start + 1] for a, b in kinase.pieces)
+        positions = [p for a, b in kinase.pieces for p in range(a, b + 1)]
+        (hit,) = pskd_hmm.annotate(
+            [lxc.ChainSequence.from_string(seq)], new_map_name="PSKD", keep=False
+        )
+        return {
+            positions[hit.start - 1 + i]: node
+            for i, node in enumerate(hit["PSKD"])
+            if node is not None
+        }
+
+    return calc
+
+
+@pytest.fixture(scope="session")
+def split_at_node(
+    domain_seqs: dict[str, str], pskd_hmm: PyHMMer
+) -> abc.Callable[[str, int], tuple[str, str]]:
+    """Factory cutting a domain into its N- and C-lobe parts at an HMM node.
+
+    ``split_at_node(name, node)`` returns the residues up to the last one numbered ``<= node``
+    and from the first one numbered ``> node``. Residues without numbering between them are
+    dropped.
+    """
+
+    def split(name: str, node: int) -> tuple[str, str]:
+        seq = domain_seqs[name]
+        (hit,) = pskd_hmm.annotate(
+            [lxc.ChainSequence.from_string(seq)], new_map_name="PSKD", keep=False
+        )
+        numbered = [
+            (i, n) for i, n in zip(range(hit.start - 1, hit.end), hit["PSKD"], strict=True) if n
+        ]
+        last_n = max(i for i, n in numbered if n <= node)
+        first_c = min(i for i, n in numbered if n > node)
+        return seq[: last_n + 1], seq[first_c:]
+
+    return split
+
+
 @pytest.fixture
 def kinase(make_kinase: abc.Callable[..., SyntheticKinase]) -> SyntheticKinase:
     """One kinase domain with 50-residue random flanks."""

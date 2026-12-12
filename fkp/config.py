@@ -1,11 +1,22 @@
 """Load the YAML pipeline configuration as attribute-accessible dictionaries."""
 
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import yaml
-from easydict import EasyDict
+from easydict import EasyDict as _EasyDict
 
 from fkp.constants import DEFAULT_CONFIG_PATH
+
+if TYPE_CHECKING:
+
+    class EasyDict(_EasyDict):
+        """Type-checking stub: arbitrary attributes resolve to ``Any``."""
+
+        def __getattr__(self, name: str) -> Any: ...
+
+else:
+    EasyDict = _EasyDict
 
 
 class ConfigLoader:

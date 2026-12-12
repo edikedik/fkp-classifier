@@ -10,7 +10,6 @@ from pathlib import Path
 import lXtractor.chain as lxc
 import lXtractor.ext.hmm as lxh
 import pyhmmer
-from easydict import EasyDict
 from loguru import logger
 from lXtractor.core.exceptions import NoOverlap
 from lXtractor.core.segment import Segment
@@ -21,6 +20,7 @@ from toolz import valmap
 from tqdm import tqdm
 
 from fkp.assets import hmm_dir
+from fkp.config import EasyDict
 from fkp.constants import HMM_FILES, PLANT_HMM_URL, PLANT_HMMS_PATH, RESOURCES_PATH
 
 

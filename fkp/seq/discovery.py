@@ -5,19 +5,19 @@ from __future__ import annotations
 import operator as op
 import typing as t
 from collections import abc
-from itertools import islice
+from itertools import combinations, pairwise
 from pathlib import Path
 
 import lXtractor.chain as lxc
 import lXtractor.ext.hmm as lxh
 import numpy as np
-from easydict import EasyDict
 from loguru import logger
 from lXtractor.ext import PyHMMer
-from lXtractor.util import biotite_align, read_fasta
-from more_itertools import mark_ends, one, split_when
+from lXtractor.util import read_fasta
+from more_itertools import mark_ends, one
 from tqdm import tqdm
 
+from fkp.config import EasyDict
 from fkp.constants import MSA_PATH, PSKD_NAME
 
 
@@ -39,40 +39,129 @@ def get_pskd_hmm(msa: Path = MSA_PATH, name: str = PSKD_NAME) -> lxh.PyHMMer:
     return lxh.PyHMMer.from_msa(read_fasta(msa, strip_id=False), name, "amino")
 
 
-def take_n_filtered[T](
-    pred: abc.Callable[[T], bool], it: abc.Iterable[T], n: int
-) -> abc.Iterator[T]:
-    """Lazily take the first ``n`` items satisfying a predicate.
+def normalize_coverage(hit: lxc.ChainSequence, map_name: str) -> None:
+    """Convert the coverage values ``lXtractor`` stores as strings in a hit's meta to floats.
 
     Parameters
     ----------
-    pred
-        Predicate selecting items to keep.
-    it
-        Source items.
-    n
-        Maximum number of items to take.
+    hit
+        Hit produced by :meth:`PyHMMer.annotate`.
+    map_name
+        Name of the HMM numbering, the prefix of the meta keys.
+    """
+    for key in (f"{map_name}_cov_hmm", f"{map_name}_cov_seq"):
+        if key in hit.meta:
+            hit.meta[key] = float(hit.meta[key])
+
+
+class HitEnds(t.NamedTuple):
+    """First and last numbered residues of a hit.
+
+    Attributes
+    ----------
+    first_node, last_node
+        HMM nodes of the first and the last numbered residue.
+    first_pos, last_pos
+        1-based parent positions of these residues.
+    """
+
+    first_node: int
+    last_node: int
+    first_pos: int
+    last_pos: int
+
+
+def get_hit_ends(hit: lxc.ChainSequence, map_name: str) -> HitEnds | None:
+    """Get the first and the last numbered residues of a hit.
+
+    Parameters
+    ----------
+    hit
+        Hit with its numbering under ``map_name``.
+    map_name
+        Name of the HMM numbering.
 
     Returns
     -------
-    items
-        Iterator over at most ``n`` matching items.
+    ends
+        Numbered ends of the hit, or ``None`` if no residue is numbered.
     """
-    return islice(filter(pred, it), n)
+    try:
+        nodes = hit[map_name]
+    except KeyError:
+        return None
+    numbered = [
+        (pos, node)
+        for pos, node in zip(range(hit.start, hit.end + 1), nodes, strict=True)
+        if node is not None
+    ]
+    if not numbered:
+        return None
+    (first_pos, first_node), (last_pos, last_node) = numbered[0], numbered[-1]
+    return HitEnds(first_node, last_node, first_pos, last_pos)
 
 
-def unlink_from_parent(chains: abc.Sequence[lxc.ChainSequence]) -> None:
-    """Detach chains from their parent's children.
+def set_merge_meta(
+    child: lxc.ChainSequence,
+    hits: abc.Sequence[lxc.ChainSequence],
+    map_name: str,
+    num_hmm_nodes: int,
+    kind: str,
+    score: float,
+    pvalue: float,
+    bias: float,
+) -> None:
+    """Describe a hit merged from two fragments with the same meta fields as an unmerged hit.
+
+    Coverages are computed identically for all merged hits: ``cov_hmm`` is the fraction of
+    HMM nodes numbered in ``child``, ``cov_seq`` the fraction of ``child`` residues that
+    are numbered, so inserts between fragments count as uncovered. For an unmerged hit this
+    equals the values reported by the HMM search.
+
+    ``merge_split_node`` is the last HMM node of the N-side fragment and ``merge_node_gap``
+    the number of HMM nodes missing between the fragments (negative if they share nodes).
+    A gap reveals deletion-type merges that have no residues between the fragments.
 
     Parameters
     ----------
-    chains
-        Chains sharing a parent.
+    child
+        Merged hit with its numbering under ``map_name``.
+    hits
+        The two fragments the hit was merged from, sorted by start.
+    map_name
+        Name of the HMM numbering, the prefix of the meta keys.
+    num_hmm_nodes
+        Number of nodes in the HMM.
+    kind
+        Merging route: ``"joint"`` (re-scored concatenation) or ``"direct"`` (fragments
+        with non-overlapping numbering, joined without re-scoring).
+    score, pvalue, bias
+        Statistics to store under ``{map_name}_score`` and so on.
     """
-    ids = [c.id for c in chains]
-    for chain in chains:
-        chain.parent = None
-        chain.parent.children = chain.parent.children.filter(lambda x: x.id not in ids)
+    first, second = hits
+    first_ends = get_hit_ends(first, map_name)
+    second_ends = get_hit_ends(second, map_name)
+    num_numbered = sum(x is not None for x in child[map_name])
+    child.meta.update(
+        {
+            f"{map_name}_score": score,
+            f"{map_name}_pvalue": pvalue,
+            f"{map_name}_bias": bias,
+            f"{map_name}_cov_hmm": num_numbered / num_hmm_nodes,
+            f"{map_name}_cov_seq": num_numbered / len(child),
+            "merged": True,
+            "merge_kind": kind,
+            "merge_n_fragments": len(hits),
+        }
+    )
+    if first_ends is not None and second_ends is not None:
+        child.meta.update(
+            {
+                "merge_insert_len": max(0, second_ends.first_pos - first_ends.last_pos - 1),
+                "merge_split_node": first_ends.last_node,
+                "merge_node_gap": second_ends.first_node - first_ends.last_node - 1,
+            }
+        )
 
 
 def populate_from_segments[T](
@@ -195,12 +284,16 @@ def join_overlapping_hits(
     map_name: str,
     pyhmm: PyHMMer,
     boundary_offset: int = 5,
+    min_fragment_cov: float = 0.5,
+    fillers: abc.Sequence[tuple[int, int]] = (),
 ) -> lxc.ChainSequence | None:
     """Join hits that overlap in their ``map_name`` numbering.
 
     In contrast to :func:`join_non_overlapping_hits`, the numberings cannot be merged
-    directly. Instead, hit sequences are concatenated and annotated anew to infer a
-    non-overlapping HMM numbering, which is then mapped onto the parent.
+    directly. Instead, hit sequences are concatenated (dropping inserts between them) and
+    annotated anew to infer a non-overlapping HMM numbering. Since the concatenation is
+    built from parent slices, the parent position of each of its residues is known, so the
+    new numbering is transferred onto the parent without any alignment.
 
     Parameters
     ----------
@@ -215,46 +308,80 @@ def join_overlapping_hits(
         ``PyHMMer`` holding the reference HMM.
     boundary_offset
         Number of extra residues taken before the first hit and after the last one when
-        building the concatenated sequence.
+        building the concatenated sequence. Clipped to the parent's boundaries.
+    min_fragment_cov
+        Minimum fraction of each original hit's residues that the re-annotated hit must
+        contain. Guards against a merge that silently drops a fragment.
+    fillers
+        ``(start, end)`` 1-based parent ranges lying between the hits, e.g. weak hits within
+        an insert. They are concatenated with the hits so that the re-annotation can number
+        them, but are not required to be covered and remain in ``parent.children``.
 
     Returns
     -------
     joined
         New child inserted in ``parent.children`` in place of the original hits, or ``None`` if
-        re-annotation does not yield exactly one hit.
+        re-annotation yields no hit or more than one, or if the re-annotated hit leaves out
+        too much of any original hit. Then ``parent`` is left untouched.
+
+    Raises
+    ------
+    RuntimeError
+        If the residues of the re-annotated hit differ from those at the parent positions it
+        was mapped to (an internal consistency check).
     """
+    parent_seq = parent.seq1
 
-    def iter_hit_seqs() -> abc.Iterator[str]:
-        parent_seq = parent.seq1
-        for is_first, is_last, h in mark_ends(hits):
-            start = h.start - boundary_offset if is_first else h.start
-            end = h.end + boundary_offset if is_last else h.end
-            yield parent_seq[start:end]
+    # Parent position (1-based, in parent numbering) of each residue in the concatenated
+    # sequence. Slices are trimmed so that no position repeats if ranges touch each other.
+    ranges = sorted([*((h.start, h.end) for h in hits), *fillers])
+    positions: list[int] = []
+    for is_first, is_last, (start, end) in mark_ends(ranges):
+        start = max(parent.start, start - boundary_offset) if is_first else start
+        end = min(parent.end, end + boundary_offset) if is_last else end
+        if positions:
+            start = max(start, positions[-1] + 1)
+        positions.extend(range(start, end + 1))
 
-    merged_seq = "".join(iter_hit_seqs())
+    merged_seq = "".join(parent_seq[p - parent.start] for p in positions)
     merged_cs = lxc.ChainSequence.from_string(merged_seq)
-    try:
-        hit = one(
-            pyhmm.annotate([merged_cs], new_map_name=map_name, keep=False),
-            too_long=RuntimeError("More than one hit"),
-        )
-    except RuntimeError:
+    found = list(pyhmm.annotate([merged_cs], new_map_name=map_name, keep=False))
+    if len(found) != 1:
         return None
+    (hit,) = found
 
-    # creates "S" parent numbering within the hit
-    numbering = hit.map_numbering(parent, align_method=biotite_align)
-    start, end = numbering[0], numbering[-1]
+    # Hit coordinates are 1-based and inclusive within the concatenated sequence
+    hit_positions = positions[hit.start - 1 : hit.end]
+    if "".join(parent_seq[p - parent.start] for p in hit_positions) != "".join(hit.seq1):
+        raise RuntimeError(f"Position map of {hit} does not match the sequence of {parent}")
+    start, end = hit_positions[0], hit_positions[-1]
+
+    # The re-annotated hit is contiguous in the concatenated sequence, so it may cut through
+    # a fragment or skip one entirely. Replacing the fragments would then lose residues.
+    covered = set(hit_positions)
+    for h in hits:
+        if sum(p in covered for p in range(h.start, h.end + 1)) < min_fragment_cov * len(h):
+            return None
 
     # Infer category
     cats = hits[0].categories
     cat = cats[0] if cats else None
 
-    # Create a new merged hit child subsequence
+    # Create a new merged hit child subsequence, spanning the inserts between fragments.
+    # Residues outside of the re-annotated hit (i.e., inserts) have no HMM numbering.
     new_child = parent.spawn_child(start, end, map_name, cat, keep=False)
-    hit.relate(new_child, map_name, "i", "S")
-    new_child.meta.update(filter(lambda it: map_name in it[0], hit.meta.items()))
-    new_child.meta["merged"] = True
-    new_child.meta["merge_kind"] = "overlapping"
+    node_at = dict(zip(hit_positions, hit[map_name], strict=True))
+    new_child[map_name] = [node_at.get(p) for p in range(start, end + 1)]
+    set_merge_meta(
+        new_child,
+        hits,
+        map_name,
+        pyhmm.hmm.M,
+        "joint",
+        score=hit.meta[f"{map_name}_score"],
+        pvalue=hit.meta[f"{map_name}_pvalue"],
+        bias=hit.meta[f"{map_name}_bias"],
+    )
 
     # Handle parent-child relationship and remove old hits
     loc_h1 = one(i for i, c in enumerate(parent.children) if c.id == hits[0].id)
@@ -269,14 +396,22 @@ class PKDiscoverer:
     """Discover PK domains with a PK-domain HMM and merge fragmentary hits.
 
     Hits are ``lxc.ChainSequence`` children of the searched chains, with 1-based inclusive
-    coordinates.
+    coordinates. Each carries ``{name}_score``, ``_pvalue``, ``_bias``, ``_cov_hmm`` and
+    ``_cov_seq`` as floats in its ``meta``. Hits merged from fragments additionally hold
+    ``merged``, ``merge_kind`` (``"direct"`` or ``"joint"``), ``merge_n_fragments``,
+    ``merge_insert_len`` (residues between the fragments), ``merge_split_node`` and
+    ``merge_node_gap`` (HMM nodes missing between the fragments; negative if they share
+    nodes). Their score and bias are fragment sums for the direct route, and those of a
+    joint alignment for the joint one. Hits with a refused merge carry ``merge_refused``
+    (``"ambiguous"``, ``"veto"`` or ``"rescoring"``).
 
     Parameters
     ----------
     cfg
         Discovery config. Initial-hit thresholds (``min_score``, ``min_cov_hmm``,
         ``min_cov_seq``, ``min_size``) are read from its ``annotation`` block if present,
-        otherwise from the top level. ``max_insert`` and ``max_overlap`` control hit merging.
+        otherwise from the top level. ``max_insert``, ``max_overlap``, ``min_split_node``,
+        ``rescore_min_insert`` and ``weak_min_score`` control hit merging.
         Top-level ``min_cov_hmm``, ``min_cov_seq``, ``min_score``, ``min_size`` (lower bounds)
         and ``max_pvalue`` (strict upper bound) drive :meth:`post_join_filter`; unset ones
         are not applied.
@@ -350,12 +485,11 @@ class PKDiscoverer:
             min_size=self.ann_cfg.get("min_size", 1),
             min_cov_seq=self.ann_cfg.get("min_cov_seq", 0),
         )
-        if strip_hmm_ord:
-            for hit in hits:
+        for hit in hits:
+            normalize_coverage(hit, self.assign_name)
+            if strip_hmm_ord:
                 hit.name = hit.name.split("_")[0]
-                yield hit
-        else:
-            yield from hits
+            yield hit
 
     def join_hits(
         self,
@@ -363,13 +497,27 @@ class PKDiscoverer:
     ) -> None:
         """Join fragmentary hits caused by large inserts, modifying the chain in place.
 
-        Two rounds of joining are performed:
+        Two hits are compatible if the N-side hit is at least ``min_size`` residues long and
+        ends at HMM node ``min_split_node`` or later, the insert between them is at most
+        ``max_insert`` residues and they share at most ``max_overlap`` HMM nodes. Only
+        adjacent hits that are each other's sole compatible partner, and have no other hit
+        within ``max_insert`` residues, are merged. Hits with a compatible partner that fails
+        these conditions are refused as ``"ambiguous"``, which covers chimeras with a second
+        domain's lobe and fragments of three or more pieces.
 
-            #. Directly mergeable hits with continuous HMM numbering are interspersed with
-               inserts and concatenated into a single hit.
-            #. Indirectly mergeable hits with overlapping HMM numbering are re-annotated
-               after concatenation without inserts. The resulting HMM numbering is then
-               transferred to a hit variant that has the original inserts.
+        Accepted pairs are merged as follows:
+
+            #. Pairs with an insert of at least ``rescore_min_insert`` residues are re-scored
+               without the insert. Weak PSKD hits (score of at least ``weak_min_score``) within
+               the insert are used as fillers, unless one shares more than ``max_overlap`` nodes
+               with a partner, which refuses the merge as ``"veto"``.
+            #. Pairs with a shorter insert and non-overlapping HMM numbering are deletion-type
+               merges. They are joined directly with the summed score, and the missing nodes are
+               stored as ``merge_node_gap``. Re-scoring is skipped, as it cannot change the split.
+            #. Other pairs with a shorter insert are re-scored without fillers.
+
+        A failed re-scoring refuses the merge as ``"rescoring"``. Refused hits are left in
+        place as separate hits, with the reason stored in their ``merge_refused`` meta.
 
         Parameters
         ----------
@@ -377,103 +525,123 @@ class PKDiscoverer:
             Chain whose hits (children named :attr:`assign_name`) should be joined.
         """
 
-        def get_ends(c1: lxc.ChainSequence, c2: lxc.ChainSequence) -> tuple[int, int, int] | None:
-            c1_end_item = c1.get_closest(self.assign_name, self.pyhmm.hmm.M, reverse=True)
-            c2_start_item = c2.get_closest(self.assign_name, 1)
+        name = self.assign_name
+        hits = sorted(
+            parent_chain.children.filter(lambda x: x.name == name), key=op.attrgetter("start")
+        )
+        ends = [get_hit_ends(h, name) for h in hits]
 
-            if c1_end_item is None or c2_start_item is None:
-                return None
-
-            c1_end = c1_end_item._asdict()[self.assign_name]
-            c2_start = c2_start_item._asdict()[self.assign_name]
-            insert_size = c2_start_item.i - c1_end_item.i + 1
-            return c1_end, c2_start, insert_size
-
-        def not_directly_mergeable(c1: lxc.ChainSequence, c2: lxc.ChainSequence) -> bool:
-            ends = get_ends(c1, c2)
-            if ends is None:
-                # throw a warning?
-                return True
-            c1_end, c2_start, insert_size = ends
+        def compatible(i: int, j: int) -> bool:
+            # Hits are sorted by start, so ``i`` is the N-side fragment
+            e_i, e_j = ends[i], ends[j]
+            if e_i is None or e_j is None:
+                return False
             return (
-                len(c1) < self.ann_cfg.min_size
-                or len(c2) < self.ann_cfg.min_size
-                or c1_end >= c2_start
-                or insert_size > self.cfg.max_insert
+                len(hits[i]) >= self.ann_cfg.min_size
+                and len(hits[j]) >= self.ann_cfg.min_size
+                and e_i.last_node >= self.cfg.min_split_node
+                and e_j.first_pos - e_i.last_pos - 1 <= self.cfg.max_insert
+                and e_i.last_node - e_j.first_node + 1 <= self.cfg.max_overlap
             )
 
-        def not_indirectly_mergeable(c1: lxc.ChainSequence, c2: lxc.ChainSequence) -> bool:
-            ends = get_ends(c1, c2)
-            if ends is None:
-                # throw a warning?
-                return True
-            insert_size = ends[-1]
-            items_c1_end = take_n_filtered(
-                lambda x: x is not None, c1[self.assign_name], self.cfg.max_overlap
-            )
-            items_c2_start = take_n_filtered(
-                lambda x: x is not None,
-                c2[self.assign_name][::-1],
-                self.cfg.max_overlap,
-            )
-            overlap = set(items_c1_end) & set(items_c2_start)
+        def refuse(*refused: lxc.ChainSequence, reason: str) -> None:
+            for h in refused:
+                h.meta["merge_refused"] = reason
 
-            return (
-                len(c1) < self.ann_cfg.min_size
-                or len(c2) < self.ann_cfg.min_size
-                or insert_size > self.cfg.max_insert
-                or len(overlap) > self.cfg.max_overlap
+        def find_fillers(i: int, j: int) -> list[tuple[int, int]] | None:
+            # Weak hits within the insert fill the numbering. A weak hit that shares too many
+            # HMM nodes with a partner means the insert may hold a copy of it: refuse the merge.
+            e_i, e_j = ends[i], ends[j]
+            if e_i is None or e_j is None:
+                raise ValueError(f"Hits {hits[i]} and {hits[j]} lack numbered residues.")
+            ins_start, ins_end = e_i.last_pos + 1, e_j.first_pos - 1
+            insert = parent_chain.seq1[
+                ins_start - parent_chain.start : ins_end - parent_chain.start + 1
+            ]
+            weak_hits = self.pyhmm.annotate(
+                [lxc.ChainSequence.from_string(insert)],
+                new_map_name=name,
+                min_score=self.cfg.weak_min_score,
+                keep=False,
             )
+            nodes_i = {n for n in hits[i][name] if n is not None}
+            nodes_j = {n for n in hits[j][name] if n is not None}
+            fillers: list[tuple[int, int]] = []
+            for w in weak_hits:
+                w_nodes = {n for n in w[name] if n is not None}
+                if max(len(w_nodes & nodes_i), len(w_nodes & nodes_j)) > self.cfg.max_overlap:
+                    return None
+                fillers.append((ins_start + w.start - 1, ins_start + w.end - 1))
+            return fillers
 
         def populate_meta(
-            merged_hit: lxc.ChainSequence, hits: abc.Sequence[lxc.ChainSequence]
+            merged_hit: lxc.ChainSequence, pair: abc.Sequence[lxc.ChainSequence]
         ) -> None:
-            num_nodes_covered = sum(x is not None for x in merged_hit[self.assign_name])
-            cov_hmm_name = f"{self.assign_name}_cov_hmm"
-            cov_seq_name = f"{self.assign_name}_cov_seq"
-            score_name = f"{self.assign_name}_score"
-            bias_name = f"{self.assign_name}_bias"
-            pval_name = f"{self.assign_name}_pvalue"
-            score_sum = sum(h.meta[score_name] for h in hits)
-            pval_max = max(h.meta[pval_name] for h in hits)
-            meta_upd = {
-                cov_hmm_name: num_nodes_covered / self.pyhmm.hmm.M,
-                cov_seq_name: num_nodes_covered / len(merged_hit),
-                score_name: score_sum,
-                pval_name: pval_max,
-                bias_name: None,
-                "merged": True,
-                "merge_kind": "non-overlapping",
-            }
-            merged_hit.meta.update(meta_upd)
+            # Fragments were scored independently: sum scores and biases, and take the
+            # worst p-value (a bound, not the p-value of a joint alignment)
+            set_merge_meta(
+                merged_hit,
+                pair,
+                name,
+                self.pyhmm.hmm.M,
+                "direct",
+                score=sum(h.meta[f"{name}_score"] for h in pair),
+                pvalue=max(h.meta[f"{name}_pvalue"] for h in pair),
+                bias=sum(h.meta[f"{name}_bias"] for h in pair),
+            )
 
-        # First passage for directly mergeable hits
-        hits = parent_chain.children.filter(lambda x: x.name == self.assign_name)
-        splits = filter(lambda x: len(x) > 1, split_when(hits, not_directly_mergeable))
-        for split in map(lxc.ChainList, splits):
-            # logger.debug(f"Merging {split} for {parent_chain}")
+        partners: dict[int, list[int]] = {i: [] for i in range(len(hits))}
+        for i, j in combinations(range(len(hits)), 2):
+            if compatible(i, j):
+                partners[i].append(j)
+                partners[j].append(i)
+
+        # Neighbours regardless of HMM numbering: a hit overlapping another one in the
+        # numbering still competes for the insert, e.g. a second N-lobe next to the first
+        near: dict[int, set[int]] = {i: set() for i in range(len(hits))}
+        for i, j in pairwise(range(len(hits))):
+            if hits[j].start - hits[i].end - 1 <= self.cfg.max_insert:
+                near[i].add(j)
+                near[j].add(i)
+
+        pairs = [
+            (i, j)
+            for i, j in pairwise(range(len(hits)))
+            if partners[i] == [j] and partners[j] == [i] and near[i] == {j} and near[j] == {i}
+        ]
+        paired = {i for pair in pairs for i in pair}
+        for i, partner_idx in partners.items():
+            if partner_idx and i not in paired:
+                refuse(hits[i], reason="ambiguous")
+
+        for i, j in pairs:
+            a, b = hits[i], hits[j]
+            e_a, e_b = ends[i], ends[j]
+            if e_a is None or e_b is None:
+                continue
             try:
-                merged = join_non_overlapping_hits(parent_chain, split, self.assign_name)
-                populate_meta(merged, split)
-            except Exception as e:  # noqa: BLE001 - log and skip any failed merge
-                logger.error(
-                    f"Failed to merge non-overlapping hits hits in {split}. "
-                    f"Unlinking them from their parent sequence. "
-                    f"Inspect the exception below to troubleshoot."
+                insert_len = e_b.first_pos - e_a.last_pos - 1
+                if insert_len < self.cfg.rescore_min_insert and e_a.last_node < e_b.first_node:
+                    # Deletion-type: nothing to cut out, so re-scoring would split it again
+                    merged = join_non_overlapping_hits(parent_chain, [a, b], name)
+                    populate_meta(merged, [a, b])
+                    continue
+                fillers: list[tuple[int, int]] = []
+                if insert_len >= self.cfg.rescore_min_insert:
+                    found = find_fillers(i, j)
+                    if found is None:
+                        refuse(a, b, reason="veto")
+                        continue
+                    fillers = found
+                merged = join_overlapping_hits(
+                    parent_chain, [a, b], name, self.pyhmm, fillers=fillers
                 )
-                logger.exception(e)
-                unlink_from_parent(split)
-
-        # Second passage for indirectly mergeable hits
-        hits = parent_chain.children.filter(lambda x: x.name == self.assign_name)
-        splits = filter(lambda x: len(x) > 1, split_when(hits, not_indirectly_mergeable))
-        for split in map(lxc.ChainList, splits):
-            try:
-                join_overlapping_hits(parent_chain, split, self.assign_name, self.pyhmm)
+                if merged is None:
+                    refuse(a, b, reason="rescoring")
             except Exception as e:  # noqa: BLE001 - log and skip any failed join
                 logger.error(
-                    f"Failed to join overlapping hits hits in {split}. "
-                    f"Unlinking them from their parent sequence. "
+                    f"Failed to join hits {a} and {b}. "
+                    f"Keeping them as separate hits. "
                     f"Inspect the exception below to troubleshoot."
                 )
                 logger.exception(e)
